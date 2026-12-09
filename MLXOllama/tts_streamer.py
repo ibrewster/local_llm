@@ -50,7 +50,11 @@ class TTSStreamer(spawn_context.Process):
                 if not isinstance(msg, (tuple, list)):
                     msg = (msg, )
 
-                self.send_tts(*msg)
+                try:
+                    self.send_tts(*msg)
+                except Exception:
+                    logging.exception("Failed to process TTS queue message; continuing")
+                    continue
                 self._msgs_streamed += 1
 
 
@@ -58,6 +62,16 @@ class TTSStreamer(spawn_context.Process):
             logging.info("TTS Streamer process exiting")
 
     def send_tts(self, data, speed=1.1, voice="af_sarah"):
+        try:
+            if isinstance(speed, bool):
+                raise ValueError("speed must be numeric")
+            speed = float(speed)
+            if not numpy.isfinite(speed) or speed <= 0:
+                raise ValueError("speed must be a positive finite number")
+        except (TypeError, ValueError, OverflowError):
+            logging.warning("Invalid TTS speed %r; using default speed 1.1", speed)
+            speed = 1.1
+
         replacements = {
             # Sky / skies fixes (most important for you)
             "skies": "skize",

@@ -384,10 +384,17 @@ async def get_live_context() -> list[LiveEntity]:
         raise ValueError("Expected a text response from Home Assistant")
 
     text = result.content[0].text
+    if result.is_error:
+        raise RuntimeError(f"Home Assistant MCP error for GetLiveContext: {text}")
     if not text or not text.strip():
         raise ValueError("Home Assistant MCP returned an empty response for GetLiveContext")
 
-    payload = json.loads(text)
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError as e:
+        raise ValueError(
+            f"Home Assistant MCP returned non-JSON for GetLiveContext: {text[:200]!r}"
+        ) from e
     exposed_entities: str = payload["result"]
     exposed_entities = re.sub(r"^Live Context:.*?\n", "", exposed_entities, flags=re.DOTALL).strip()
 
@@ -555,8 +562,13 @@ async def itunes_cache_refresh():
 
 
 async def refresh_cache_background():
-    cache = await create_ha_cache()
-    static_caches['HA'] = cache
+    try:
+        cache = await create_ha_cache()
+        static_caches['HA'] = cache
+        await _save_static_caches()
+        logging.info("Background HA prompt cache refresh succeeded")
+    except Exception as e:
+        logging.error(f"Background HA cache refresh failed: {e}", exc_info=True)
 
 
 async def _morning_cache_factory(*_args, **_kwargs):

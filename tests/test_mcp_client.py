@@ -120,6 +120,170 @@ class TestMCPService(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.service._initialized)
 
 
+class TestMCPServiceMultiServer(unittest.IsolatedAsyncioTestCase):
+    """Tests for multi-server isolation and reconnect behavior in MCPService."""
+
+    def _make_mock_tool(self, name: str):
+        tool = MagicMock()
+        tool.name = name
+        tool.model_copy = MagicMock(
+            side_effect=lambda update=None: self._make_mock_tool(
+                update["name"] if update and "name" in update else name
+            )
+        )
+        return tool
+
+    async def test_multi_server_tool_prefixing_and_routing(self):
+        """Tools are prefixed by server name and routed back to the matching server."""
+        ha_client = AsyncMock()
+        ha_client.is_connected = MagicMock(return_value=True)
+        ha_client.list_tools.return_value = [self._make_mock_tool("homeassistant__GetLiveContext")]
+        ha_client.call_tool.return_value = MagicMock(is_error=False, content=[], data="ha_ok")
+
+        other_client = AsyncMock()
+        other_client.is_connected = MagicMock(return_value=True)
+        other_client.list_tools.return_value = [self._make_mock_tool("get_state")]
+        other_client.call_tool.return_value = MagicMock(is_error=False, content=[], data="other_ok")
+
+        def client_factory(cfg):
+            if "homeassistant" in cfg["mcpServers"]:
+                return ha_client
+            return other_client
+
+        config = {
+            "mcpServers": {
+                "homeassistant": {"url": "http://ha.local/api/mcp"},
+                "HA-MCP": {"url": "http://hamcp.local/mcp"},
+            }
+        }
+        with patch("MLXOllama.mcp_client.Client", side_effect=client_factory):
+            service = MCPService(config)
+            tools = await service.list_tools()
+            self.assertEqual(
+                {t.name for t in tools},
+                {"homeassistant_homeassistant__GetLiveContext", "HA-MCP_get_state"},
+            )
+            self.assertEqual(
+                service.available_tools,
+                {"homeassistant_homeassistant__GetLiveContext", "HA-MCP_get_state"},
+            )
+
+            res = await service.call_tool("homeassistant_homeassistant__GetLiveContext", {"x": 1})
+            self.assertEqual(res.data, "ha_ok")
+            ha_client.call_tool.assert_awaited_once_with(
+                "homeassistant__GetLiveContext", {"x": 1}, raise_on_error=False
+            )
+            other_client.call_tool.assert_not_awaited()
+
+            with self.assertRaises(ClientError):
+                await service.call_tool("unknown_server_tool", {})
+
+            await service.close()
+
+    async def test_multi_server_recovers_only_disconnected_server(self):
+        """When one backend drops its session, only that backend resets and retries."""
+        ha_clients = []
+
+        def make_ha_client():
+            c = AsyncMock()
+            c.is_connected = MagicMock(return_value=True)
+            if not ha_clients:
+                # First HA client simulates a server restart mid-call
+                c.call_tool.side_effect = ConnectionError("Connection closed")
+                c.list_tools.side_effect = ConnectionError("Connection closed")
+            else:
+                # Reconnected HA client succeeds
+                c.call_tool.return_value = MagicMock(is_error=False, content=[], data="recovered")
+                c.list_tools.return_value = [self._make_mock_tool("homeassistant__GetLiveContext")]
+            ha_clients.append(c)
+            return c
+
+        sibling_client = AsyncMock()
+        sibling_client.is_connected = MagicMock(return_value=True)
+        sibling_client.list_tools.return_value = [self._make_mock_tool("ping")]
+
+        def client_factory(cfg):
+            if "homeassistant" in cfg["mcpServers"]:
+                return make_ha_client()
+            return sibling_client
+
+        config = {
+            "mcpServers": {
+                "homeassistant": {"url": "http://ha.local/api/mcp"},
+                "HA-MCP": {"url": "http://hamcp.local/mcp"},
+            }
+        }
+        with patch("MLXOllama.mcp_client.Client", side_effect=client_factory):
+            service = MCPService(config)
+
+            # list_tools should reset only HA and succeed on retry
+            tools = await service.list_tools()
+            self.assertIn("homeassistant_homeassistant__GetLiveContext", {t.name for t in tools})
+            self.assertIn("HA-MCP_ping", {t.name for t in tools})
+            self.assertEqual(len(ha_clients), 2)
+            sibling_client.close.assert_not_awaited()
+
+            # Simulate HA session dropping again (is_connected() -> False)
+            ha_clients[-1].is_connected.return_value = False
+            res = await service.call_tool("homeassistant_homeassistant__GetLiveContext")
+            self.assertEqual(res.data, "recovered")
+            self.assertEqual(len(ha_clients), 3)
+            sibling_client.close.assert_not_awaited()
+
+            await service.close()
+
+    async def test_multi_server_skips_down_server_without_wedging(self):
+        """A temporarily unreachable server does not break healthy siblings and reconnects later."""
+        ha_down = True
+
+        def client_factory(cfg):
+            c = AsyncMock()
+            c.is_connected = MagicMock(return_value=True)
+            if "homeassistant" in cfg["mcpServers"]:
+                if ha_down:
+                    c.__aenter__.side_effect = ConnectionError("HA rebooting")
+                else:
+                    c.list_tools.return_value = [self._make_mock_tool("homeassistant__GetLiveContext")]
+            else:
+                c.list_tools.return_value = [self._make_mock_tool("ok_tool")]
+            return c
+
+        config = {
+            "mcpServers": {
+                "homeassistant": {"url": "http://ha.local/api/mcp"},
+                "HA-MCP": {"url": "http://hamcp.local/mcp"},
+            }
+        }
+        with patch("MLXOllama.mcp_client.Client", side_effect=client_factory):
+            service = MCPService(config)
+
+            # First list_tools while HA is down still returns healthy sibling tools
+            tools1 = await service.list_tools()
+            self.assertEqual({t.name for t in tools1}, {"HA-MCP_ok_tool"})
+
+            # Once HA is back up, the next list_tools reconnects cleanly
+            ha_down = False
+            tools2 = await service.list_tools()
+            self.assertEqual(
+                {t.name for t in tools2},
+                {"homeassistant_homeassistant__GetLiveContext", "HA-MCP_ok_tool"},
+            )
+            await service.close()
+
+    def test_tool_should_skip_matches_namespaced_ha_tools(self):
+        """SKIPPED_MCP_TOOLS glob patterns match both legacy and domain-namespaced HA tools."""
+        from MLXOllama.mcp_client import _tool_should_skip
+
+        self.assertTrue(_tool_should_skip("homeassistant_homeassistant__GetLiveContext"))
+        self.assertTrue(_tool_should_skip("homeassistant_GetLiveContext"))
+        self.assertTrue(_tool_should_skip("homeassistant_media_player__HassMediaPause"))
+        self.assertTrue(_tool_should_skip("homeassistant_media_player__HassMediaSearchAndPlay"))
+        self.assertTrue(_tool_should_skip("HA-MCP_ha_get_state"))
+        self.assertFalse(_tool_should_skip("homeassistant_intent__HassTurnOn"))
+        self.assertFalse(_tool_should_skip("web_fetch_fetch"))
+
+
+
 def test_mcp_service():
     """Top-level test function executing end-to-end verification of MCPService."""
     async def _runner():

@@ -211,6 +211,7 @@ async def api_chat():
 
     model_name = data.get("model", config.QUICK_MODEL)
     options = utils.parse_options(data.get("options", {}))
+    options.setdefault("xtc_probability", 0.0)
     stream = data.get("stream", True)
     tools = data.get("tools") or None
     think = data.get("think", False)
