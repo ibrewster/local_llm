@@ -312,16 +312,24 @@ def speak_thread(speak_queue):
 
             try:
                 buffer = ""
-                token_queue, _ = submit_inference_job( # Submits to another, dedicated, inference thread
-                    message,
-                    thinking=use_thinking,
+                opts = asyncio.run(
+                    setup_inference(message, thinking=use_thinking)
+                )
+                thinking_state: dict[str, Any] = {}
+                if use_thinking:
+                    with utils.tokenizer_lock:
+                        formatted_prompt = opts.processor.tokenizer.decode(opts.prompt_tokens)
+                    if _prompt_starts_in_thinking(formatted_prompt[-64:]):
+                        thinking_state["in_thinking"] = True
+
+                token_queue, _ = submit_inference( # Submits to another, dedicated, inference thread
+                    opts,
                     sampler=utils.FUN_SAMPLER,
                     max_kv_size=2048,
                     max_tokens=4096,
                     priority=True
                 )
 
-                is_thinking = False
                 sentence_count = 0
                 while True:
                     result = token_queue.get()
@@ -331,25 +339,7 @@ def speak_thread(speak_queue):
                         buffer = "I'm sorry, but an error occured. Please check the logs for more information."
                         break
 
-                    # Check for state changes
-                    if "<think>" in token_text or '<channel|>' in token_text:
-                        is_thinking = True
-                        # Strip the tag itself if it's bundled with other text
-                        token_text = token_text.replace("<think>", "")
-                        token_text = token_text.replace('<channel|>', "")
-
-                    if "</think>" in token_text or '<|channel>' in token_text:
-                        is_thinking = False
-                        # Strip the tag and continue—only text AFTER this is the 'answer'
-                        token_text = token_text.split("<|channel>")[-1]
-                        if not token_text:
-                            continue
-
-                    # If the model is currently 'thinking', skip sending to buffer/TTS
-                    if is_thinking:
-                        continue
-
-                    content = token_text
+                    content = _strip_thinking_token(token_text, thinking_state, final=is_done)
                     if not content:
                         if is_done:
                             break
@@ -364,22 +354,23 @@ def speak_thread(speak_queue):
                         last_match = matches[-1]
                         split_point = last_match.end()
 
-                        complete = buffer[:split_point]
+                        complete = buffer[:split_point].strip()
                         buffer = buffer[split_point:]
 
-                        if sentence_count == 0:
-                            logging.info(f"Mode: {'Reasoning' if use_thinking else 'Instant'}")
-                            logging.info(f"Time to first sentence: {time.time()-t1}")
-                        sentence_count += 1
-                        logging.debug(complete.strip())
-                        tts_queue.put((complete.strip(), speed, voice))
+                        if complete:
+                            if sentence_count == 0:
+                                logging.info(f"Mode: {'Reasoning' if use_thinking else 'Instant'}")
+                                logging.info(f"Time to first sentence: {time.time()-t1}")
+                            sentence_count += 1
+                            logging.debug(complete)
+                            tts_queue.put((complete, speed, voice))
 
                     if is_done: # failsafe, but we shouldn't get here.
                         break
 
                 # Flush remaining text
-                if buffer:
-                    tts_queue.put((buffer, speed, voice))
+                if buffer.strip():
+                    tts_queue.put((buffer.strip(), speed, voice))
             finally:
                 tts_queue.put("__FLUSH__")
                 logging.info(f"Completed inference in {time.time() - t1}")
@@ -781,6 +772,13 @@ def _strip_thinking_token(
 
     state["pending_thinking_text"] = pending
     return "".join(output)
+
+
+def _prompt_starts_in_thinking(formatted_prompt: str) -> bool:
+    """Return True if the prompt ends inside an unclosed thinking block."""
+    state: dict[str, Any] = {}
+    _strip_thinking_token(formatted_prompt, state)
+    return state.get("in_thinking", False)
 
 
 async def generate_stream(stream, model_info, msg_history, options,
