@@ -171,21 +171,21 @@ Fun fact category: {daily_fact_category}
         print(f"Failed to update LLM cache with news: {e}")
         return False
     
-def format_result(result: dict) -> str:
+def format_result(result: dict) -> tuple[str, int]:
     """
     Format a news search result dict into a compact plain-text string
     suitable for passing to an LLM.
 
-    Returns a string with national and local stories separated, each story
-    rendered as a compact headline + summary block.
+    Returns a tuple of (formatted_text, total_stories) with local, US,
+    and global stories ordered to match broadcast delivery.
     """
-    global_stories = result.get("global_stories", [])
-    us_stories = result.get("us_stories", [])
     local_stories = result.get("local_stories", [])
+    us_stories = result.get("us_stories", [])
+    global_stories = result.get("global_stories", [])
 
     lines: list[str] = []
-    
-    total_stories = len(global_stories) + len(us_stories) + len(local_stories)
+
+    total_stories = len(local_stories) + len(us_stories) + len(global_stories)
 
     def _render_stories(stories: list[dict]) -> list[str]:
         out = []
@@ -197,9 +197,9 @@ def format_result(result: dict) -> str:
                 out.append(f"   {summary}")
         return out
 
-    if global_stories:
-        lines.append("## Global")
-        lines.extend(_render_stories(global_stories))
+    if local_stories:
+        lines.append("## Local")
+        lines.extend(_render_stories(local_stories))
 
     if us_stories:
         if lines:
@@ -207,11 +207,11 @@ def format_result(result: dict) -> str:
         lines.append("## US")
         lines.extend(_render_stories(us_stories))
 
-    if local_stories:
+    if global_stories:
         if lines:
             lines.append("")
-        lines.append("## Local")
-        lines.extend(_render_stories(local_stories))
+        lines.append("## Global")
+        lines.extend(_render_stories(global_stories))
 
     return "\n".join(lines), total_stories
 
