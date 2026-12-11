@@ -18,9 +18,8 @@ import mlx.utils as mx_utils
 import mlx.core as mx
 
 from cachetools import TTLCache
-from huggingface_hub import snapshot_download
 from mlx_vlm import sample_utils, load
-from mlx_vlm.utils import load_config
+from mlx_vlm.utils import get_model_path as mlx_get_model_path, load_config
 from sentence_transformers import SentenceTransformer
 
 from . import config
@@ -157,32 +156,30 @@ def init_logging():
 def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
-def get_model_path(repo_id: str) -> Path:
-    """Returns the local snapshot path for a huggingface repo, downloading if needed.
-    If already cached, this is instantaneous — no network call."""
-    return Path(snapshot_download(repo_id=repo_id, local_files_only=True))
-
-def model_digest(model_id: str) -> str:
+def model_digest(model_path: Path) -> str:
     """SHA-256 of the model's config.json — stable across process restarts,
     changes if the model is actually updated."""
-    _config = get_model_path(model_id) / "config.json"
+    _config = model_path / "config.json"
     return "sha256:" + hashlib.sha256(_config.read_bytes()).hexdigest()
 
-def model_details(model_name: str) -> dict:
-    """Build details from the actual loaded model config."""
-
-    model_info = loaded_models[model_name]
-    repo_id = model_info['repo_id']
-    model_config = model_info['config']
-    family = family_name(model_info['name'], model_config.get("model_type", "qwen"))
+def _build_model_details(model_name: str, repo_id: str, model_config: dict) -> dict:
+    """Build details from the loaded model config."""
+    family = family_name(model_name, model_config.get("model_type", "qwen"))
     return {
         "parent_model": "",
         "format": "safetensors",
         "family": family,
         "families": [family],
         "parameter_size": _param_size(model_name, model_config),
-        "quantization_level": _quant_from_repo_id(repo_id)
+        "quantization_level": _quant_from_repo_id(repo_id),
     }
+
+def model_details(model_name: str) -> dict:
+    """Return cached details for a loaded model."""
+    model_info = loaded_models[model_name]
+    if "details" in model_info:
+        return model_info["details"]
+    return _build_model_details(model_info['name'], model_info['repo_id'], model_info['config'])
 
 def _param_size(name: str, model_config: dict):
     if s := _param_size_from_name(name):
@@ -234,14 +231,13 @@ def _quant_from_repo_id(repo_id: str) -> str:
     return "unknown"
 
 def base_model_entry(model_info: dict) -> dict:
-    repo_id = model_info['repo_id']
     return {
         "name": model_info['name'],
         "model": model_info['name'],
-        "modified_at": model_modified_at(repo_id),
-        "size": model_size(repo_id),
-        "digest": model_digest(repo_id),
-        "details": model_details(model_info['name']),
+        "modified_at": model_info['modified_at'],
+        "size": model_info['size'],
+        "digest": model_info['digest'],
+        "details": model_info['details'],
         "capabilities": ["completion", "vision", "tools"],
     }
 
@@ -272,15 +268,17 @@ def extract_embed_inputs(data: dict) -> list[str]:
         return [str(x) for x in raw if x is not None]
     return []
 
-def model_modified_at(repo_id) -> str:
+def model_modified_at(model_path: Path) -> str:
     """Use the mtime of config.json in the snapshot as a proxy for 'last modified'."""
-    mtime = (get_model_path(repo_id) / "config.json").stat().st_mtime
+    mtime = (model_path / "config.json").stat().st_mtime
     return datetime.fromtimestamp(mtime, tz=timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
-def model_size(repo_id) -> int:
+def model_size(model_path: Path) -> int:
     """Sum of all blob file sizes — actual disk usage of the model."""
-    blobs_dir = get_model_path(repo_id).parent.parent / "blobs"
-    return sum(f.stat().st_size for f in blobs_dir.iterdir() if f.is_file())
+    blobs_dir = model_path.parent.parent / "blobs"
+    if blobs_dir.is_dir():
+        return sum(f.stat().st_size for f in blobs_dir.iterdir() if f.is_file())
+    return sum(f.stat().st_size for f in model_path.rglob("*") if f.is_file())
 
 def family_name(model_name: str, model_type: str):
     # Prioritize obvious families from name
@@ -322,22 +320,28 @@ def is_tool_response_request(messages: list) -> bool:
 
 def load_model(name, path):
     logging.info(f"Loading {name}")
-    model, processor = load(path)
-    model_config = load_config(path)
+    model_path = mlx_get_model_path(path)
+    model, processor = load(str(model_path))
+    model_config = load_config(model_path)
 
     model_bytes = sum(
         x.nbytes
         for _, x in mx_utils.tree_flatten(model.parameters())
         if isinstance(x, mx.array)
     )
-    
+
     loaded_models[name] = {
         "model": model,
         "processor": processor,
         "config": model_config,
         "repo_id": path,
+        "model_path": model_path,
         "name": name,
         "size_vram": model_bytes,
+        "modified_at": model_modified_at(model_path),
+        "size": model_size(model_path),
+        "digest": model_digest(model_path),
+        "details": _build_model_details(name, path, model_config),
     }
     model_ready[name] = threading.Event()
     model_ready[name].set()
