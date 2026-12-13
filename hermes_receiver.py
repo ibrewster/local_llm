@@ -13,17 +13,26 @@ import math
 import multiprocessing as mp
 import multiprocessing.shared_memory as shm
 import signal
+import subprocess
 import threading
 import time
 import urllib
 import urllib.error
 import urllib.request
+
+from contextlib import contextmanager
+from functools import partial
 from urllib.parse import quote
 
 import setproctitle
 import sounddevice as sd
 
-from receiver_config import AIRPLAY_ID, CLIENT_ID
+import receiver_config
+
+AIRPLAY_ID = getattr(receiver_config, "AIRPLAY_ID", None)
+CLIENT_ID = getattr(receiver_config, "CLIENT_ID", None)
+DUCK_BACKEND = getattr(receiver_config, "DUCK_BACKEND", "airplay")
+DUCK_DEVICE = getattr(receiver_config, "DUCK_DEVICE", None)
 
 # Audio parameters (match sender)
 IP = "239.0.0.1"
@@ -200,6 +209,37 @@ and data loss, while ensuring the playback thread remains responsive.
         print("Receiver process complete")
 
 
+def fade_airplay(
+    start: int,
+    end: int,
+    duration: float = 0.4,
+    steps: int = 16,
+    control: str = "AirPlayDuck",
+) -> None:
+    """Smoothly ramp an ALSA control between two percentages (0-100)."""
+    try:
+        if steps <= 0 or duration <= 0:
+            subprocess.run(["amixer", "-q", "sset", control, f"{end}%"], check=False)
+            return
+
+        delay = duration / steps
+        with subprocess.Popen(
+            ["amixer", "-q", "-s"],
+            stdin=subprocess.PIPE,
+            text=True,
+        ) as proc:
+            assert proc.stdin is not None
+            for i in range(1, steps + 1):
+                level = round(start + (end - start) * (i / steps))
+                proc.stdin.write(f"sset '{control}' {level}%\n")
+                proc.stdin.flush()
+                if i < steps:
+                    time.sleep(delay)
+            proc.stdin.close()
+    except OSError as e:
+        print(f"ALSA volume ducking failed: {e}")
+
+
 def set_airplay_volume(level):
     """Set the AirPlay device volume to the requested level.
 
@@ -226,6 +266,38 @@ def set_airplay_volume(level):
     except (urllib.error.URLError, TimeoutError) as e:
         print(f"Volume ducking failed: {e}")
         return False
+
+
+@contextmanager
+def duck_airplay(
+    duck_level: int = 60,
+    fade_down: float = 0.3,
+    fade_up: float = 0.6,
+    control: str | None = None,
+):
+    """Duck AirPlay before an announcement and always restore it afterward.
+
+    Dispatches according to ``DUCK_BACKEND`` (default ``"airplay"``):
+    - ``"alsa"``: smoothly fades a local ALSA mixer control via ``fade_airplay``.
+    - ``"airplay"``: sets remote AirPlay volume via ``set_airplay_volume``.
+    """
+    if DUCK_BACKEND == "alsa":
+        alsa_control = control or DUCK_DEVICE or "AirPlayDuck"
+        duck = partial(fade_airplay, 100, duck_level, duration=fade_down, control=alsa_control)
+        unduck = partial(fade_airplay, duck_level, 100, duration=fade_up, control=alsa_control)
+    elif DUCK_BACKEND == "airplay":
+        duck = partial(set_airplay_volume, duck_level)
+        unduck = partial(set_airplay_volume, 100)
+    else:
+        if DUCK_BACKEND is not None:
+            print(f"Unknown DUCK_BACKEND: {DUCK_BACKEND!r}")
+        duck = unduck = lambda: None
+
+    duck()
+    try:
+        yield
+    finally:
+        unduck()
 
 def signal_ha(is_playing: bool):
     """Send a signal to Home Assistant to indicate the local Hermes audio state.
@@ -271,13 +343,14 @@ def audio_ducker(duck_event: BidirectionalEvent):
         while not exit_flag.is_set():
             if not duck_event.wait_set(timeout=0.5):
                 continue
-            set_airplay_volume(50)
-            signal_ha(True)
             print("Ducking Airplay Volume")
-            duck_event.wait_clear()
-            print("Restoring Airplay Volume")
-            set_airplay_volume(100)
-            signal_ha(False)
+            try:
+                with duck_airplay():
+                    signal_ha(True)
+                    duck_event.wait_clear()
+                    print("Restoring Airplay Volume")
+            finally:
+                signal_ha(False)
     except KeyboardInterrupt:
         pass
     
@@ -419,6 +492,7 @@ if __name__ == '__main__':
         
     if volume_thread.is_alive():
         duck_audio.clear()
+        volume_thread.join(timeout=2)
 
     for sl in ring_slices:
         sl.release()

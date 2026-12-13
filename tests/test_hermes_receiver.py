@@ -1,8 +1,10 @@
 import array
 import struct
 import sys
+import threading
+import types
 import unittest
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, call, patch
 
 class TestHermesReceiver(unittest.TestCase):
     def setUp(self):
@@ -84,6 +86,133 @@ class TestHermesReceiver(unittest.TestCase):
             del buf
             ring_shm.close()
             ring_shm.unlink()
+
+    def test_config_defaults_backward_compatible(self):
+        fake_cfg = types.ModuleType('receiver_config')
+        fake_cfg.AIRPLAY_ID = "Living Room"
+        fake_cfg.CLIENT_ID = None
+        with patch.dict(sys.modules, {'receiver_config': fake_cfg}):
+            sys.modules.pop('hermes_receiver', None)
+            import hermes_receiver as hr
+            self.assertEqual(hr.DUCK_BACKEND, "airplay")
+            self.assertIsNone(hr.DUCK_DEVICE)
+
+        fake_cfg_none = types.ModuleType('receiver_config')
+        fake_cfg_none.AIRPLAY_ID = "Living Room"
+        fake_cfg_none.CLIENT_ID = "kitchen"
+        fake_cfg_none.DUCK_BACKEND = None
+        with patch.dict(sys.modules, {'receiver_config': fake_cfg_none}):
+            sys.modules.pop('hermes_receiver', None)
+            import hermes_receiver as hr
+            self.assertIsNone(hr.DUCK_BACKEND)
+            self.assertIsNone(hr.DUCK_DEVICE)
+            with patch.object(hr, 'set_airplay_volume') as mock_set, \
+                 patch.object(hr, 'fade_airplay') as mock_fade:
+                with hr.duck_airplay():
+                    pass
+                mock_set.assert_not_called()
+                mock_fade.assert_not_called()
+
+    def test_duck_airplay_http_and_restore_on_error(self):
+        import hermes_receiver as hr
+        with patch.object(hr, 'AIRPLAY_ID', 'Mac Studio'), \
+             patch.object(hr, 'DUCK_BACKEND', 'airplay'), \
+             patch.object(hr, 'set_airplay_volume') as mock_set, \
+             patch.object(hr, 'fade_airplay') as mock_fade:
+            with self.assertRaises(RuntimeError):
+                with hr.duck_airplay():
+                    self.assertEqual(mock_set.call_args_list, [call(60)])
+                    raise RuntimeError("boom")
+            self.assertEqual(
+                mock_set.call_args_list,
+                [call(60), call(100)],
+            )
+            mock_fade.assert_not_called()
+
+    def test_duck_airplay_alsa_default_and_custom_device(self):
+        import hermes_receiver as hr
+        with patch.object(hr, 'DUCK_BACKEND', 'alsa'), \
+             patch.object(hr, 'DUCK_DEVICE', None), \
+             patch.object(hr, 'fade_airplay') as mock_fade, \
+             patch.object(hr, 'set_airplay_volume') as mock_set:
+            with hr.duck_airplay():
+                pass
+            self.assertEqual(
+                mock_fade.call_args_list,
+                [
+                    call(100, 60, duration=0.3, control='AirPlayDuck'),
+                    call(60, 100, duration=0.6, control='AirPlayDuck'),
+                ],
+            )
+            mock_set.assert_not_called()
+
+        with patch.object(hr, 'DUCK_BACKEND', 'alsa'), \
+             patch.object(hr, 'DUCK_DEVICE', 'CustomSoftVol'), \
+             patch.object(hr, 'fade_airplay') as mock_fade:
+            with self.assertRaises(ValueError):
+                with hr.duck_airplay():
+                    raise ValueError("interrupted")
+            self.assertEqual(
+                mock_fade.call_args_list,
+                [
+                    call(100, 60, duration=0.3, control='CustomSoftVol'),
+                    call(60, 100, duration=0.6, control='CustomSoftVol'),
+                ],
+            )
+
+    def test_duck_airplay_unknown_backend_noop(self):
+        import hermes_receiver as hr
+        with patch.object(hr, 'fade_airplay') as mock_fade, \
+             patch.object(hr, 'set_airplay_volume') as mock_set, \
+             patch.object(hr, 'DUCK_BACKEND', 'pulseaudio'):
+            with hr.duck_airplay():
+                pass
+            mock_fade.assert_not_called()
+            mock_set.assert_not_called()
+
+    def test_fade_airplay_handles_oserror(self):
+        import hermes_receiver as hr
+        with patch.object(hr.subprocess, 'Popen', side_effect=FileNotFoundError("no amixer")):
+            hr.fade_airplay(100, 60, duration=0.1, steps=2)
+
+    def test_audio_ducker_uses_context_manager(self):
+        import hermes_receiver as hr
+        events = []
+        duck_event = hr.BidirectionalEvent()
+        fake_exit = threading.Event()
+        entered = threading.Event()
+
+        def fake_fade(start, end, duration=0.4, steps=16, control='AirPlayDuck'):
+            events.append(('fade', start, end, control))
+
+        def fake_ha(state):
+            events.append(('ha', state))
+            if state:
+                entered.set()
+
+        with patch.object(hr, 'DUCK_BACKEND', 'alsa'), \
+             patch.object(hr, 'DUCK_DEVICE', 'AirPlayDuck'), \
+             patch.object(hr, 'fade_airplay', side_effect=fake_fade), \
+             patch.object(hr, 'signal_ha', side_effect=fake_ha), \
+             patch.object(hr, 'exit_flag', fake_exit, create=True):
+            t = threading.Thread(target=hr.audio_ducker, args=(duck_event,), daemon=True)
+            t.start()
+            duck_event.set()
+            self.assertTrue(entered.wait(timeout=2))
+            fake_exit.set()
+            duck_event.clear()
+            t.join(timeout=2)
+            self.assertFalse(t.is_alive())
+
+        self.assertEqual(
+            events,
+            [
+                ('fade', 100, 60, 'AirPlayDuck'),
+                ('ha', True),
+                ('fade', 60, 100, 'AirPlayDuck'),
+                ('ha', False),
+            ],
+        )
 
 if __name__ == '__main__':
     unittest.main()

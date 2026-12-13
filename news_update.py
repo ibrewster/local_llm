@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Fetch Exa news briefing and push to Home Assistant REST API."""
+import html
 import random
+import re
 from pathlib import Path
 import sys
 from datetime import datetime, timezone, date, timedelta
@@ -11,6 +13,7 @@ from exa_py import Exa
 
 HA_URL = "http://10.27.81.207:8123"
 HA_TOKEN = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiIzZDMyMzcxZWVhNGM0NDg3ODlhMjZjYmQ5YmYwMTFkZCIsImlhdCI6MTc3NjExODgxMCwiZXhwIjoyMDkxNDc4ODEwfQ.ZKVSGYGQDXRxp3ans4LWGEeNd4kakdACOJaR3B0LkdY"
+WIKI_HEADERS = {"User-Agent": "FairbanksMorningBriefing/1.0 (local personal TTS pipeline)"}
 
 def fetch_briefing() -> dict | None:
     exa=Exa("2a346e12-05d4-48b3-8193-d2ae8fc32b60")
@@ -134,26 +137,127 @@ def get_tdih_options():
     return header + "\n" + "\n".join(lines)    
     
     
-def pick_random_category():
-    lines = (Path(__file__).parent / "briefing_categories.txt").read_text().splitlines()
-    lines = [l for l in lines if l.strip()]
-    
-    rng = random.Random(date.today().toordinal())
-    rng.shuffle(lines)
-    return lines[0].strip()
-    
+def get_dyk_options() -> str:
+    """Fetch Wikipedia's current Did You Know hooks with brief article context."""
+    try:
+        resp = requests.get(
+            "https://en.wikipedia.org/w/api.php",
+            params={
+                "action": "parse",
+                "page": "Template:Did_you_know",
+                "prop": "text",
+                "format": "json",
+                "formatversion": 2,
+            },
+            headers=WIKI_HEADERS,
+            timeout=10,
+        )
+        resp.raise_for_status()
+        raw_html = resp.json().get("parse", {}).get("text", "")
+    except Exception as e:
+        print(f"Failed to fetch Wikipedia DYK: {e}", file=sys.stderr)
+        return ""
+
+    hooks: list[tuple[str, list[str]]] = []
+    for ul in re.findall(r"<ul>(.*?)</ul>", raw_html, re.S):
+        parsed: list[tuple[str, list[str]]] = []
+        for li in re.findall(r"<li>(.*?)</li>", ul, re.S):
+            text = html.unescape(re.sub(r"<[^>]+>", "", li))
+            text = re.sub(r"\s*\([^)]*(?:pictured|illustrated)[^)]*\)", "", text, flags=re.I)
+            text = re.sub(r"\s+", " ", text).strip()
+            if text.startswith("... that") or text.startswith("… that"):
+                titles = [
+                    html.unescape(t)
+                    for t in re.findall(r'<b>.*?title="([^"]+)".*?</b>', li, re.S)
+                ]
+                parsed.append((text, titles))
+        if parsed:
+            hooks = parsed
+            break
+
+    if not hooks:
+        return ""
+
+    # Batch-fetch concise 2-sentence extracts for the bolded Wikipedia articles
+    all_titles: list[str] = []
+    for _, titles in hooks:
+        for t in titles:
+            if t not in all_titles:
+                all_titles.append(t)
+
+    extracts: dict[str, str] = {}
+    if all_titles:
+        try:
+            ext_resp = requests.get(
+                "https://en.wikipedia.org/w/api.php",
+                params={
+                    "action": "query",
+                    "prop": "extracts",
+                    "exintro": 1,
+                    "explaintext": 1,
+                    "exsentences": 2,
+                    "redirects": 1,
+                    "titles": "|".join(all_titles[:20]),
+                    "format": "json",
+                    "formatversion": 2,
+                },
+                headers=WIKI_HEADERS,
+                timeout=10,
+            )
+            ext_resp.raise_for_status()
+            query_data = ext_resp.json().get("query", {})
+            norm = {n["from"]: n["to"] for n in query_data.get("normalized", [])}
+            redir = {r["from"]: r["to"] for r in query_data.get("redirects", [])}
+            pages = {
+                p["title"]: re.sub(r"\s+", " ", p.get("extract", "")).strip()
+                for p in query_data.get("pages", [])
+                if p.get("extract")
+            }
+            for t in all_titles:
+                resolved = redir.get(norm.get(t, t), norm.get(t, t))
+                if resolved in pages:
+                    extracts[t] = pages[resolved]
+        except Exception as e:
+            print(f"Failed to fetch Wikipedia DYK context: {e}", file=sys.stderr)
+
+    lines = ["Fun fact options (Wikipedia Did You Know):"]
+    for text, titles in hooks:
+        lines.append(f"- {text}")
+        for t in titles:
+            if extracts.get(t):
+                lines.append(f"  Context: {extracts[t]}")
+    return "\n".join(lines)
+
+
+def pick_word_of_the_day() -> str:
+    """Deterministically pick a non-repeating daily word from word_of_the_day.txt."""
+    words = [
+        w.strip()
+        for w in (Path(__file__).parent / "word_of_the_day.txt").read_text().splitlines()
+        if w.strip()
+    ]
+    ordinal = date.today().toordinal()
+    cycle, idx = divmod(ordinal, len(words))
+    rng = random.Random(cycle)
+    rng.shuffle(words)
+    return words[idx]
+
+
 def build_llm_cache(stories: str) -> bool:
-    daily_fact_category = pick_random_category()
+    word_of_the_day = pick_word_of_the_day()
+    dyk = get_dyk_options()
     tdih = get_tdih_options()
-    
-    prompt = f"""Today is: {datetime.now().strftime('%A, %B %d')} (make sure to mention the day of the week)
 
-{stories.strip()}
-    
-Fun fact category: {daily_fact_category}
-
-{tdih}    
-    """
+    sections = [
+        f"Today is: {datetime.now().strftime('%A, %B %d, %Y')} (make sure to mention the day of the week)",
+        stories.strip(),
+        f"Word of the day: {word_of_the_day}",
+    ]
+    if dyk:
+        sections.append(dyk)
+    if tdih:
+        sections.append(tdih)
+    prompt = "\n\n".join(s for s in sections if s) + "\n"
     
     print("Updating LLM with cached prompt:")
     print(prompt)
