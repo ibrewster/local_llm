@@ -8,11 +8,13 @@ optionally ducks AirPlay volume while playback is active, so the local speaker o
 remains audible without being overpowered by the AirPlay stream.
 """
 import array
+import http.client
 import json
 import math
 import multiprocessing as mp
 import multiprocessing.shared_memory as shm
 import signal
+import socket
 import subprocess
 import threading
 import time
@@ -33,6 +35,7 @@ AIRPLAY_ID = getattr(receiver_config, "AIRPLAY_ID", None)
 CLIENT_ID = getattr(receiver_config, "CLIENT_ID", None)
 DUCK_BACKEND = getattr(receiver_config, "DUCK_BACKEND", "airplay")
 DUCK_DEVICE = getattr(receiver_config, "DUCK_DEVICE", None)
+MULTICAST_INTERFACE = getattr(receiver_config, "MULTICAST_INTERFACE", None)
 
 # Audio parameters (match sender)
 IP = "239.0.0.1"
@@ -41,6 +44,18 @@ CHANNELS = 1
 RATE = 24000
 FRAMES_PER_PACKET = 1024  # must match sender
 SAMPLE_FORMAT = 'float32'
+
+# Network recovery parameters (evaluated only off the packet-receiving hot path)
+RECONNECT_BACKOFF_INITIAL = 1.0
+RECONNECT_BACKOFF_MAX = 5.0
+NET_CHECK_TICKS = 6         # 6 * 0.5s idle timeout = 3s between route checks
+IGMP_REFRESH_TICKS = 120    # 120 * 0.5s idle timeout = 60s between IGMP refreshes
+SLEEP_JUMP_SECONDS = 5.0    # wall-vs-monotonic divergence threshold for sleep/wake
+HTTP_TIMEOUT = 1.5
+RESTORE_RETRY_INITIAL = 5.0
+RESTORE_RETRY_MAX = 30.0
+RESTORE_MAX_ATTEMPTS = 6
+_HTTP_ERRORS = (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError)
 
 # Queue Parameters
 START_THRESHOLD = 3 # minimum packets to start playback
@@ -141,6 +156,40 @@ class BidirectionalEvent:
         return self._clear_event.wait(timeout=timeout)
 
 
+def _get_multicast_interface(probe_ip: str = IP, port: int = PORT) -> str | None:
+    """Return the local non-loopback IPv4 address routed toward probe_ip, or None."""
+    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        probe.connect((probe_ip, port))
+        local_ip = probe.getsockname()[0]
+    except OSError:
+        return None
+    finally:
+        probe.close()
+
+    if not local_ip or local_ip == "0.0.0.0" or local_ip.startswith(("127.", "169.254.")):
+        return None
+    return local_ip
+
+
+def _open_multicast_socket(local_ip: str) -> tuple[socket.socket, bytes]:
+    """Create, bind, and join the multicast group on local_ip."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, int(3.5 * 1024 * 1024))
+        actual_size = sock.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)
+        print(f"Allocated SO_RCVBUF: {actual_size} bytes")
+        sock.bind(('', PORT))
+        mreq = socket.inet_aton(IP) + socket.inet_aton(local_ip)
+        sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
+        sock.settimeout(0.5)
+        return sock, mreq
+    except Exception:
+        sock.close()
+        raise
+
+
 def receiver_process(shm_name, read_idx, write_idx, exit_flag):
     """Drain the UDP socket directly into the shared ring buffer.
 
@@ -153,13 +202,11 @@ By isolating the socket reader, this process can drain incoming packets into the
 preallocated ring buffer as quickly as they arrive. This prevents socket overruns
 and data loss, while ensuring the playback thread remains responsive.
     """
-    import socket
-
     def _sigterm_handler(signum, frame):
         print("Signal handler in RECEIVER called")
         raise KeyboardInterrupt("SIGTERM received from launchd in RECEIVER")
-    
-    signal.signal(signal.SIGTERM, _sigterm_handler)    
+
+    signal.signal(signal.SIGTERM, _sigterm_handler)
 
     setproctitle.setproctitle("Hermes Socket Receiver")
     try:
@@ -167,35 +214,98 @@ and data loss, while ensuring the playback thread remains responsive.
     except TypeError:
         # Python < 3.13
         existing_shm = shm.SharedMemory(name=shm_name)
-    
+
     buf = existing_shm.buf
     ring_views = [buf[i * BLOCK_BYTES : (i + 1) * BLOCK_BYTES] for i in range(RING_SIZE)]
 
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, int(3.5 * 1024 * 1024))
-    actual_size = sock.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)
-    print(f"Allocated SO_RCVBUF: {actual_size} bytes")    
-    sock.bind(('', PORT))
-    mreq = socket.inet_aton(IP) + socket.inet_aton('0.0.0.0')
-    sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
-    sock.settimeout(0.5)
+    mask = MASK
+    ring_size = RING_SIZE
+    block_bytes = BLOCK_BYTES
+    exit_is_set = exit_flag.is_set
 
     try:
-        while not exit_flag.is_set():
-            try:
-                slot = write_idx.value & MASK
-                sock.recv_into(ring_views[slot], BLOCK_BYTES)
-                
-                write_idx.value += 1
-                if (write_idx.value - read_idx.value) > RING_SIZE:
-                    read_idx.value = write_idx.value - RING_SIZE
+        backoff = RECONNECT_BACKOFF_INITIAL
+        logged_wait = False
 
-            except socket.timeout:
+        while not exit_is_set():
+            local_ip = MULTICAST_INTERFACE or _get_multicast_interface()
+            if not local_ip:
+                if not logged_wait:
+                    print("Network unavailable; waiting for multicast interface...")
+                    logged_wait = True
+                exit_flag.wait(backoff)
+                backoff = min(backoff * 2, RECONNECT_BACKOFF_MAX)
                 continue
 
+            try:
+                sock, mreq = _open_multicast_socket(local_ip)
+            except OSError as e:
+                print(f"Multicast socket setup failed on {local_ip}: {e}; retrying in {backoff:.1f}s")
+                exit_flag.wait(backoff)
+                backoff = min(backoff * 2, RECONNECT_BACKOFF_MAX)
+                continue
+
+            print(f"Joined multicast {IP}:{PORT} on {local_ip}")
+            backoff = RECONNECT_BACKOFF_INITIAL
+            logged_wait = False
+
+            recv_into = sock.recv_into
+            last_write_idx = write_idx.value
+            idle_ticks = 0
+            last_wall = time.time()
+            last_mono = time.monotonic()
+
+            try:
+                while not exit_is_set():
+                    try:
+                        slot = write_idx.value & mask
+                        recv_into(ring_views[slot], block_bytes)
+
+                        write_idx.value += 1
+                        if (write_idx.value - read_idx.value) > ring_size:
+                            read_idx.value = write_idx.value - ring_size
+
+                    except socket.timeout:
+                        # All health checks run strictly when idle (off the packet hot path).
+                        now_wall = time.time()
+                        now_mono = time.monotonic()
+                        if abs((now_wall - last_wall) - (now_mono - last_mono)) > SLEEP_JUMP_SECONDS:
+                            print("Clock jump detected (sleep/wake); rejoining multicast")
+                            break
+                        last_wall = now_wall
+                        last_mono = now_mono
+
+                        cur_write = write_idx.value
+                        if cur_write != last_write_idx:
+                            last_write_idx = cur_write
+                            idle_ticks = 0
+                            continue
+
+                        idle_ticks += 1
+                        if idle_ticks % NET_CHECK_TICKS != 0:
+                            continue
+
+                        if not MULTICAST_INTERFACE:
+                            current_ip = _get_multicast_interface()
+                            if current_ip != local_ip:
+                                print(f"Network interface changed ({local_ip} -> {current_ip}); rejoining multicast")
+                                break
+
+                        if idle_ticks >= IGMP_REFRESH_TICKS:
+                            try:
+                                sock.setsockopt(socket.IPPROTO_IP, socket.IP_DROP_MEMBERSHIP, mreq)
+                            except OSError:
+                                pass
+                            sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
+                            idle_ticks = 0
+
+            except OSError as e:
+                print(f"Socket error in receiver ({e}); reconnecting")
+            finally:
+                sock.close()
+
     except KeyboardInterrupt:
-        print("Received Keyboard Inerrupt. Exiting.")
+        print("Received Keyboard Interrupt. Exiting.")
         exit_flag.set()
     finally:
         print("Exiting Receiver Process")
@@ -205,7 +315,6 @@ and data loss, while ensuring the playback thread remains responsive.
         buf.release()
         del buf
         existing_shm.close()
-        sock.close()
         print("Receiver process complete")
 
 
@@ -261,9 +370,9 @@ def set_airplay_volume(level):
     req.add_header('Content-Type', 'application/x-www-form-urlencoded')
     
     try:
-        with urllib.request.urlopen(req, timeout=2) as response:
+        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as response:
             return response.status in (200, 204)
-    except (urllib.error.URLError, TimeoutError) as e:
+    except _HTTP_ERRORS as e:
         print(f"Volume ducking failed: {e}")
         return False
 
@@ -293,13 +402,15 @@ def duck_airplay(
             print(f"Unknown DUCK_BACKEND: {DUCK_BACKEND!r}")
         duck = unduck = lambda: None
 
-    duck()
+    duck_ok = duck()
+    state = {"ducked": duck_ok is not False, "restored": True}
     try:
-        yield
+        yield state
     finally:
-        unduck()
+        if duck_ok is not False:
+            state["restored"] = unduck() is not False
 
-def signal_ha(is_playing: bool):
+def signal_ha(is_playing: bool) -> bool:
     """Send a signal to Home Assistant to indicate the local Hermes audio state.
 
     This is used by the ducker to notify Home Assistant when the local audio is
@@ -310,7 +421,7 @@ def signal_ha(is_playing: bool):
         is_playing: Boolean indicating whether the local audio is playing.
     """
     if CLIENT_ID is None:
-        return
+        return True
 
     HA_URL = "http://10.27.81.207:8123/api/webhook/remote_audio_status"
 
@@ -325,9 +436,11 @@ def signal_ha(is_playing: bool):
     )
 
     try:
-        urllib.request.urlopen(req, timeout=2)
-    except (urllib.error.URLError, TimeoutError) as e:
+        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT):
+            return True
+    except _HTTP_ERRORS as e:
         print(f"Failed to signal Home Assistant: {e}")
+        return False
 
 def audio_ducker(duck_event: BidirectionalEvent):
     """Lower AirPlay volume while local Hermes audio is active.
@@ -339,18 +452,52 @@ def audio_ducker(duck_event: BidirectionalEvent):
     stack.
     """
     print("Ducker Started")
+    pending_unduck = False
+    pending_ha_stop = False
+    restore_delay = RESTORE_RETRY_INITIAL
+    restore_attempts = 0
+    next_retry = 0.0
+
     try:
         while not exit_flag.is_set():
             if not duck_event.wait_set(timeout=0.5):
+                if (pending_unduck or pending_ha_stop) and time.monotonic() >= next_retry:
+                    if pending_unduck and set_airplay_volume(100) is not False:
+                        pending_unduck = False
+                    if pending_ha_stop and signal_ha(False) is not False:
+                        pending_ha_stop = False
+                    if pending_unduck or pending_ha_stop:
+                        restore_attempts += 1
+                        if restore_attempts >= RESTORE_MAX_ATTEMPTS:
+                            pending_unduck = False
+                            pending_ha_stop = False
+                        else:
+                            restore_delay = min(restore_delay * 2, RESTORE_RETRY_MAX)
+                            next_retry = time.monotonic() + restore_delay
                 continue
+
+            pending_unduck = False
+            pending_ha_stop = False
             print("Ducking Airplay Volume")
+            duck_state = None
+            ha_started = False
             try:
-                with duck_airplay():
-                    signal_ha(True)
-                    duck_event.wait_clear()
+                with duck_airplay() as duck_state:
+                    ha_started = signal_ha(True) is not False
+                    while not exit_flag.is_set() and not duck_event.wait_clear(timeout=0.5):
+                        pass
                     print("Restoring Airplay Volume")
+            except Exception as e:
+                print(f"Ducker error: {e}")
             finally:
-                signal_ha(False)
+                if ha_started and signal_ha(False) is False:
+                    pending_ha_stop = True
+                if duck_state is not None and not duck_state["restored"]:
+                    pending_unduck = True
+                if pending_unduck or pending_ha_stop:
+                    restore_delay = RESTORE_RETRY_INITIAL
+                    restore_attempts = 0
+                    next_retry = time.monotonic() + restore_delay
     except KeyboardInterrupt:
         pass
     
@@ -476,7 +623,24 @@ if __name__ == '__main__':
     ):
         print("Listening for UDP audio...")
         try:
-            exit_flag.wait()  # Blocks forever, zero CPU
+            while not exit_flag.wait(timeout=2.0):
+                if not proc.is_alive():
+                    print(f"Receiver process exited unexpectedly (code={proc.exitcode}); restarting...")
+                    proc.join(timeout=1)
+                    proc = mp.Process(
+                        target=receiver_process,
+                        args=(ring_shm.name, read_idx, write_idx, exit_flag),
+                        daemon=True,
+                    )
+                    proc.start()
+                if not volume_thread.is_alive():
+                    print("Ducker thread exited unexpectedly; restarting...")
+                    volume_thread = threading.Thread(
+                        target=audio_ducker,
+                        daemon=True,
+                        args=(duck_audio,),
+                    )
+                    volume_thread.start()
             print("exit_flag is now set")
         except KeyboardInterrupt:
             print("Received keyboard interrupt. Exiting")
