@@ -1,7 +1,9 @@
 import array
 import http.client
+import json
 import socket
 import struct
+import subprocess
 import sys
 import threading
 import types
@@ -497,6 +499,153 @@ class TestHermesReceiver(unittest.TestCase):
 
         self.assertEqual(airplay_calls, [60, 100, 100])
         self.assertEqual(ha_calls, [True, False, False])
+
+    def test_set_pipewire_volume_matches_app_and_sets_volume(self):
+        import hermes_receiver as hr
+
+        sample_output = json.dumps([
+            {
+                "index": 103,
+                "driver": "PipeWire",
+                "properties": {"application.name": "PipeWire ALSA [python3.13]"},
+            },
+            {
+                "index": 451,
+                "driver": "PipeWire",
+                "properties": {"application.name": "PipeWire ALSA [shairport-sync]"},
+            },
+        ])
+        list_res = subprocess.CompletedProcess([], 0, stdout=sample_output, stderr="")
+        set_res = subprocess.CompletedProcess([], 0, stdout="", stderr="")
+
+        with patch.object(hr.subprocess, 'run', side_effect=[list_res, set_res]) as mock_run:
+            self.assertTrue(hr.set_pipewire_volume(60))
+
+        self.assertEqual(
+            mock_run.call_args_list,
+            [
+                call(
+                    ["pactl", "--format=json", "list", "sink-inputs"],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                    timeout=2,
+                ),
+                call(
+                    ["pactl", "set-sink-input-volume", "451", "60%"],
+                    check=False,
+                    timeout=2,
+                ),
+            ],
+        )
+
+    def test_set_pipewire_volume_no_match_and_errors(self):
+        import hermes_receiver as hr
+
+        empty_res = subprocess.CompletedProcess([], 0, stdout="[]", stderr="")
+        with patch.object(hr.subprocess, 'run', return_value=empty_res) as mock_run:
+            self.assertFalse(hr.set_pipewire_volume(60))
+            self.assertEqual(mock_run.call_count, 1)
+
+        with patch.object(hr.subprocess, 'run', side_effect=FileNotFoundError("no pactl")):
+            self.assertFalse(hr.set_pipewire_volume(60))
+
+        bad_json = subprocess.CompletedProcess([], 0, stdout="{invalid", stderr="")
+        with patch.object(hr.subprocess, 'run', return_value=bad_json):
+            self.assertFalse(hr.set_pipewire_volume(60))
+
+    def test_duck_airplay_pipewire_default_and_custom_device(self):
+        import hermes_receiver as hr
+
+        with patch.object(hr, 'DUCK_BACKEND', 'pipewire'), \
+             patch.object(hr, 'DUCK_DEVICE', None), \
+             patch.object(hr, 'set_pipewire_volume', return_value=True) as mock_pw, \
+             patch.object(hr, 'set_airplay_volume') as mock_http, \
+             patch.object(hr, 'fade_airplay') as mock_alsa:
+            with hr.duck_airplay() as state:
+                self.assertTrue(state["ducked"])
+            self.assertTrue(state["restored"])
+            self.assertEqual(
+                mock_pw.call_args_list,
+                [
+                    call(60, app_name='PipeWire ALSA [shairport-sync]'),
+                    call(100, app_name='PipeWire ALSA [shairport-sync]'),
+                ],
+            )
+            mock_http.assert_not_called()
+            mock_alsa.assert_not_called()
+
+        with patch.object(hr, 'DUCK_BACKEND', 'pipewire'), \
+             patch.object(hr, 'DUCK_DEVICE', 'Spotify'), \
+             patch.object(hr, 'set_pipewire_volume', return_value=True) as mock_pw:
+            with self.assertRaises(ValueError):
+                with hr.duck_airplay():
+                    raise ValueError("interrupted")
+            self.assertEqual(
+                mock_pw.call_args_list,
+                [
+                    call(60, app_name='Spotify'),
+                    call(100, app_name='Spotify'),
+                ],
+            )
+
+        with patch.object(hr, 'DUCK_BACKEND', 'pipewire'), \
+             patch.object(hr, 'set_pipewire_volume', return_value=False) as mock_pw:
+            with hr.duck_airplay() as state:
+                self.assertFalse(state["ducked"])
+            self.assertEqual(mock_pw.call_count, 1)
+            self.assertTrue(state["restored"])
+
+    def test_audio_ducker_retries_failed_pipewire_restore(self):
+        import hermes_receiver as hr
+
+        duck_event = hr.BidirectionalEvent()
+        fake_exit = threading.Event()
+        entered = threading.Event()
+        restored = threading.Event()
+        pw_calls = []
+
+        def fake_pw(level, app_name='PipeWire ALSA [shairport-sync]'):
+            pw_calls.append((level, app_name))
+            if level == 60:
+                return True
+            if sum(1 for lvl, _ in pw_calls if lvl == 100) == 1:
+                return False
+            restored.set()
+            return True
+
+        def fake_ha(state):
+            if state:
+                entered.set()
+            return True
+
+        with patch.object(hr, 'DUCK_BACKEND', 'pipewire'), \
+             patch.object(hr, 'DUCK_DEVICE', None), \
+             patch.object(hr, 'RESTORE_RETRY_INITIAL', 0.01), \
+             patch.object(hr, 'RESTORE_RETRY_MAX', 0.02), \
+             patch.object(hr, 'set_pipewire_volume', side_effect=fake_pw), \
+             patch.object(hr, 'set_airplay_volume') as mock_http, \
+             patch.object(hr, 'signal_ha', side_effect=fake_ha), \
+             patch.object(hr, 'exit_flag', fake_exit, create=True):
+            t = threading.Thread(target=hr.audio_ducker, args=(duck_event,), daemon=True)
+            t.start()
+            duck_event.set()
+            self.assertTrue(entered.wait(timeout=2))
+            duck_event.clear()
+            self.assertTrue(restored.wait(timeout=3))
+            fake_exit.set()
+            t.join(timeout=2)
+            self.assertFalse(t.is_alive())
+
+        self.assertEqual(
+            pw_calls,
+            [
+                (60, 'PipeWire ALSA [shairport-sync]'),
+                (100, 'PipeWire ALSA [shairport-sync]'),
+                (100, 'PipeWire ALSA [shairport-sync]'),
+            ],
+        )
+        mock_http.assert_not_called()
 
 if __name__ == '__main__':
     unittest.main()

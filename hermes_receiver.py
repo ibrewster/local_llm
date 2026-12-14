@@ -349,6 +349,48 @@ def fade_airplay(
         print(f"ALSA volume ducking failed: {e}")
 
 
+def _find_pipewire_sink_inputs(app_name: str) -> list[int]:
+    """Return PipeWire sink-input indices whose application.name matches ``app_name``."""
+    result = subprocess.run(
+        ["pactl", "--format=json", "list", "sink-inputs"],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=2,
+    )
+    sink_inputs = json.loads(result.stdout or "[]")
+    return [
+        entry["index"]
+        for entry in sink_inputs
+        if "index" in entry
+        and app_name in (entry.get("properties") or {}).get("application.name", "")
+    ]
+
+
+def set_pipewire_volume(
+    level: int,
+    app_name: str = "PipeWire ALSA [shairport-sync]",
+) -> bool:
+    """Set the volume of a PipeWire application's sink input(s) via pactl."""
+    try:
+        indices = _find_pipewire_sink_inputs(app_name)
+        if not indices:
+            return False
+        ok = True
+        for idx in indices:
+            res = subprocess.run(
+                ["pactl", "set-sink-input-volume", str(idx), f"{level}%"],
+                check=False,
+                timeout=2,
+            )
+            if res.returncode != 0:
+                ok = False
+        return ok
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError) as e:
+        print(f"PipeWire volume ducking failed: {e}")
+        return False
+
+
 def set_airplay_volume(level):
     """Set the AirPlay device volume to the requested level.
 
@@ -388,12 +430,17 @@ def duck_airplay(
 
     Dispatches according to ``DUCK_BACKEND`` (default ``"airplay"``):
     - ``"alsa"``: smoothly fades a local ALSA mixer control via ``fade_airplay``.
+    - ``"pipewire"``: sets a PipeWire application's sink-input volume via ``set_pipewire_volume``.
     - ``"airplay"``: sets remote AirPlay volume via ``set_airplay_volume``.
     """
     if DUCK_BACKEND == "alsa":
         alsa_control = control or DUCK_DEVICE or "AirPlayDuck"
         duck = partial(fade_airplay, 100, duck_level, duration=fade_down, control=alsa_control)
         unduck = partial(fade_airplay, duck_level, 100, duration=fade_up, control=alsa_control)
+    elif DUCK_BACKEND == "pipewire":
+        app_name = control or DUCK_DEVICE or "PipeWire ALSA [shairport-sync]"
+        duck = partial(set_pipewire_volume, duck_level, app_name=app_name)
+        unduck = partial(set_pipewire_volume, 100, app_name=app_name)
     elif DUCK_BACKEND == "airplay":
         duck = partial(set_airplay_volume, duck_level)
         unduck = partial(set_airplay_volume, 100)
@@ -403,7 +450,7 @@ def duck_airplay(
         duck = unduck = lambda: None
 
     duck_ok = duck()
-    state = {"ducked": duck_ok is not False, "restored": True}
+    state = {"ducked": duck_ok is not False, "restored": True, "unduck": unduck}
     try:
         yield state
     finally:
@@ -452,7 +499,7 @@ def audio_ducker(duck_event: BidirectionalEvent):
     stack.
     """
     print("Ducker Started")
-    pending_unduck = False
+    pending_unduck = None
     pending_ha_stop = False
     restore_delay = RESTORE_RETRY_INITIAL
     restore_attempts = 0
@@ -462,21 +509,21 @@ def audio_ducker(duck_event: BidirectionalEvent):
         while not exit_flag.is_set():
             if not duck_event.wait_set(timeout=0.5):
                 if (pending_unduck or pending_ha_stop) and time.monotonic() >= next_retry:
-                    if pending_unduck and set_airplay_volume(100) is not False:
-                        pending_unduck = False
+                    if pending_unduck and pending_unduck() is not False:
+                        pending_unduck = None
                     if pending_ha_stop and signal_ha(False) is not False:
                         pending_ha_stop = False
                     if pending_unduck or pending_ha_stop:
                         restore_attempts += 1
                         if restore_attempts >= RESTORE_MAX_ATTEMPTS:
-                            pending_unduck = False
+                            pending_unduck = None
                             pending_ha_stop = False
                         else:
                             restore_delay = min(restore_delay * 2, RESTORE_RETRY_MAX)
                             next_retry = time.monotonic() + restore_delay
                 continue
 
-            pending_unduck = False
+            pending_unduck = None
             pending_ha_stop = False
             print("Ducking Airplay Volume")
             duck_state = None
@@ -493,7 +540,7 @@ def audio_ducker(duck_event: BidirectionalEvent):
                 if ha_started and signal_ha(False) is False:
                     pending_ha_stop = True
                 if duck_state is not None and not duck_state["restored"]:
-                    pending_unduck = True
+                    pending_unduck = duck_state["unduck"]
                 if pending_unduck or pending_ha_stop:
                     restore_delay = RESTORE_RETRY_INITIAL
                     restore_attempts = 0
