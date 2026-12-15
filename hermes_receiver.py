@@ -349,44 +349,44 @@ def fade_airplay(
         print(f"ALSA volume ducking failed: {e}")
 
 
-def _find_pipewire_sink_inputs(app_name: str) -> list[int]:
-    """Return PipeWire sink-input indices whose application.name matches ``app_name``."""
-    result = subprocess.run(
-        ["pactl", "--format=json", "list", "sink-inputs"],
-        capture_output=True,
-        text=True,
-        check=True,
-        timeout=2,
-    )
-    sink_inputs = json.loads(result.stdout or "[]")
-    return [
-        entry["index"]
-        for entry in sink_inputs
-        if "index" in entry
-        and app_name in (entry.get("properties") or {}).get("application.name", "")
-    ]
-
-
-def set_pipewire_volume(
-    level: int,
+def fade_pipewire(
+    start: int,
+    end: int,
+    duration: float = 0.4,
+    steps: int = 16,
     app_name: str = "PipeWire ALSA [shairport-sync]",
 ) -> bool:
-    """Set the volume of a PipeWire application's sink input(s) via pactl."""
+    """Smoothly ramp a PipeWire application's sink-input volume via pulsectl."""
     try:
-        indices = _find_pipewire_sink_inputs(app_name)
-        if not indices:
-            return False
-        ok = True
-        for idx in indices:
-            res = subprocess.run(
-                ["pactl", "set-sink-input-volume", str(idx), f"{level}%"],
-                check=False,
-                timeout=2,
-            )
-            if res.returncode != 0:
-                ok = False
-        return ok
-    except (OSError, subprocess.SubprocessError, json.JSONDecodeError) as e:
+        import pulsectl
+    except (ImportError, OSError) as e:
+        print(f"PipeWire volume ducking failed: {e}")
+        return False
+
+    try:
+        with pulsectl.Pulse("hermes-ducker") as pulse:
+            streams = [
+                si
+                for si in pulse.sink_input_list()
+                if app_name in (si.proplist or {}).get("application.name", "")
+            ]
+            if not streams:
+                return False
+
+            if steps <= 0 or duration <= 0:
+                for si in streams:
+                    pulse.volume_set_all_chans(si, end / 100.0)
+                return True
+
+            delay = duration / steps
+            for i in range(1, steps + 1):
+                level = end / 100.0 if i == steps else (start + (end - start) * (i / steps)) / 100.0
+                for si in streams:
+                    pulse.volume_set_all_chans(si, level)
+                if i < steps:
+                    time.sleep(delay)
+            return True
+    except (pulsectl.PulseError, OSError) as e:
         print(f"PipeWire volume ducking failed: {e}")
         return False
 
@@ -430,7 +430,7 @@ def duck_airplay(
 
     Dispatches according to ``DUCK_BACKEND`` (default ``"airplay"``):
     - ``"alsa"``: smoothly fades a local ALSA mixer control via ``fade_airplay``.
-    - ``"pipewire"``: sets a PipeWire application's sink-input volume via ``set_pipewire_volume``.
+    - ``"pipewire"``: smoothly fades a PipeWire application's sink-input volume via ``fade_pipewire``.
     - ``"airplay"``: sets remote AirPlay volume via ``set_airplay_volume``.
     """
     if DUCK_BACKEND == "alsa":
@@ -439,8 +439,8 @@ def duck_airplay(
         unduck = partial(fade_airplay, duck_level, 100, duration=fade_up, control=alsa_control)
     elif DUCK_BACKEND == "pipewire":
         app_name = control or DUCK_DEVICE or "PipeWire ALSA [shairport-sync]"
-        duck = partial(set_pipewire_volume, duck_level, app_name=app_name)
-        unduck = partial(set_pipewire_volume, 100, app_name=app_name)
+        duck = partial(fade_pipewire, 100, duck_level, duration=fade_down, app_name=app_name)
+        unduck = partial(fade_pipewire, duck_level, 100, duration=fade_up, app_name=app_name)
     elif DUCK_BACKEND == "airplay":
         duck = partial(set_airplay_volume, duck_level)
         unduck = partial(set_airplay_volume, 100)

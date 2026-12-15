@@ -1,9 +1,7 @@
 import array
 import http.client
-import json
 import socket
 import struct
-import subprocess
 import sys
 import threading
 import types
@@ -500,66 +498,91 @@ class TestHermesReceiver(unittest.TestCase):
         self.assertEqual(airplay_calls, [60, 100, 100])
         self.assertEqual(ha_calls, [True, False, False])
 
-    def test_set_pipewire_volume_matches_app_and_sets_volume(self):
+    def _make_fake_pulsectl(self, streams=None, error=None):
+        fake_mod = types.ModuleType('pulsectl')
+
+        class FakePulseError(Exception):
+            pass
+
+        fake_mod.PulseError = FakePulseError
+        volume_calls = []
+
+        class FakePulse:
+            def __init__(self, client_name):
+                self.client_name = client_name
+
+            def __enter__(self):
+                if error is not None:
+                    raise error
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def sink_input_list(self):
+                return list(streams or [])
+
+            def volume_set_all_chans(self, stream, vol):
+                volume_calls.append((stream.index, round(vol, 4)))
+
+        fake_mod.Pulse = FakePulse
+        return fake_mod, volume_calls
+
+    def test_fade_pipewire_matches_app_and_ramps_volume(self):
         import hermes_receiver as hr
 
-        sample_output = json.dumps([
-            {
-                "index": 103,
-                "driver": "PipeWire",
-                "properties": {"application.name": "PipeWire ALSA [python3.13]"},
-            },
-            {
-                "index": 451,
-                "driver": "PipeWire",
-                "properties": {"application.name": "PipeWire ALSA [shairport-sync]"},
-            },
-        ])
-        list_res = subprocess.CompletedProcess([], 0, stdout=sample_output, stderr="")
-        set_res = subprocess.CompletedProcess([], 0, stdout="", stderr="")
+        streams = [
+            types.SimpleNamespace(
+                index=103,
+                proplist={"application.name": "PipeWire ALSA [python3.13]"},
+            ),
+            types.SimpleNamespace(
+                index=451,
+                proplist={"application.name": "PipeWire ALSA [shairport-sync]"},
+            ),
+        ]
+        fake_pulsectl, volume_calls = self._make_fake_pulsectl(streams=streams)
 
-        with patch.object(hr.subprocess, 'run', side_effect=[list_res, set_res]) as mock_run:
-            self.assertTrue(hr.set_pipewire_volume(60))
+        with patch.dict(sys.modules, {'pulsectl': fake_pulsectl}), \
+             patch.object(hr.time, 'sleep') as mock_sleep:
+            self.assertTrue(hr.fade_pipewire(100, 60, duration=0.4, steps=4))
 
         self.assertEqual(
-            mock_run.call_args_list,
-            [
-                call(
-                    ["pactl", "--format=json", "list", "sink-inputs"],
-                    capture_output=True,
-                    text=True,
-                    check=True,
-                    timeout=2,
-                ),
-                call(
-                    ["pactl", "set-sink-input-volume", "451", "60%"],
-                    check=False,
-                    timeout=2,
-                ),
-            ],
+            volume_calls,
+            [(451, 0.9), (451, 0.8), (451, 0.7), (451, 0.6)],
         )
+        self.assertEqual(mock_sleep.call_count, 3)
 
-    def test_set_pipewire_volume_no_match_and_errors(self):
+        volume_calls.clear()
+        with patch.dict(sys.modules, {'pulsectl': fake_pulsectl}), \
+             patch.object(hr.time, 'sleep') as mock_sleep:
+            self.assertTrue(hr.fade_pipewire(100, 60, duration=0, steps=0))
+        self.assertEqual(volume_calls, [(451, 0.6)])
+        mock_sleep.assert_not_called()
+
+    def test_fade_pipewire_no_match_missing_library_and_pulse_error(self):
         import hermes_receiver as hr
 
-        empty_res = subprocess.CompletedProcess([], 0, stdout="[]", stderr="")
-        with patch.object(hr.subprocess, 'run', return_value=empty_res) as mock_run:
-            self.assertFalse(hr.set_pipewire_volume(60))
-            self.assertEqual(mock_run.call_count, 1)
+        fake_empty, volume_calls = self._make_fake_pulsectl(streams=[])
+        with patch.dict(sys.modules, {'pulsectl': fake_empty}):
+            self.assertFalse(hr.fade_pipewire(100, 60))
+        self.assertEqual(volume_calls, [])
 
-        with patch.object(hr.subprocess, 'run', side_effect=FileNotFoundError("no pactl")):
-            self.assertFalse(hr.set_pipewire_volume(60))
+        with patch.dict(sys.modules, {'pulsectl': None}):
+            self.assertFalse(hr.fade_pipewire(100, 60))
 
-        bad_json = subprocess.CompletedProcess([], 0, stdout="{invalid", stderr="")
-        with patch.object(hr.subprocess, 'run', return_value=bad_json):
-            self.assertFalse(hr.set_pipewire_volume(60))
+        fake_err, _ = self._make_fake_pulsectl()
+        fake_err_with_exc, _ = self._make_fake_pulsectl(error=fake_err.PulseError("disconnected"))
+        fake_err_with_exc.PulseError = fake_err.PulseError
+        with patch.dict(sys.modules, {'pulsectl': fake_err_with_exc}):
+            self.assertFalse(hr.fade_pipewire(100, 60))
 
     def test_duck_airplay_pipewire_default_and_custom_device(self):
         import hermes_receiver as hr
 
         with patch.object(hr, 'DUCK_BACKEND', 'pipewire'), \
              patch.object(hr, 'DUCK_DEVICE', None), \
-             patch.object(hr, 'set_pipewire_volume', return_value=True) as mock_pw, \
+             patch.object(hr, 'fade_pipewire', return_value=True) as mock_pw, \
              patch.object(hr, 'set_airplay_volume') as mock_http, \
              patch.object(hr, 'fade_airplay') as mock_alsa:
             with hr.duck_airplay() as state:
@@ -568,8 +591,8 @@ class TestHermesReceiver(unittest.TestCase):
             self.assertEqual(
                 mock_pw.call_args_list,
                 [
-                    call(60, app_name='PipeWire ALSA [shairport-sync]'),
-                    call(100, app_name='PipeWire ALSA [shairport-sync]'),
+                    call(100, 60, duration=0.3, app_name='PipeWire ALSA [shairport-sync]'),
+                    call(60, 100, duration=0.6, app_name='PipeWire ALSA [shairport-sync]'),
                 ],
             )
             mock_http.assert_not_called()
@@ -577,20 +600,20 @@ class TestHermesReceiver(unittest.TestCase):
 
         with patch.object(hr, 'DUCK_BACKEND', 'pipewire'), \
              patch.object(hr, 'DUCK_DEVICE', 'Spotify'), \
-             patch.object(hr, 'set_pipewire_volume', return_value=True) as mock_pw:
+             patch.object(hr, 'fade_pipewire', return_value=True) as mock_pw:
             with self.assertRaises(ValueError):
                 with hr.duck_airplay():
                     raise ValueError("interrupted")
             self.assertEqual(
                 mock_pw.call_args_list,
                 [
-                    call(60, app_name='Spotify'),
-                    call(100, app_name='Spotify'),
+                    call(100, 60, duration=0.3, app_name='Spotify'),
+                    call(60, 100, duration=0.6, app_name='Spotify'),
                 ],
             )
 
         with patch.object(hr, 'DUCK_BACKEND', 'pipewire'), \
-             patch.object(hr, 'set_pipewire_volume', return_value=False) as mock_pw:
+             patch.object(hr, 'fade_pipewire', return_value=False) as mock_pw:
             with hr.duck_airplay() as state:
                 self.assertFalse(state["ducked"])
             self.assertEqual(mock_pw.call_count, 1)
@@ -605,11 +628,11 @@ class TestHermesReceiver(unittest.TestCase):
         restored = threading.Event()
         pw_calls = []
 
-        def fake_pw(level, app_name='PipeWire ALSA [shairport-sync]'):
-            pw_calls.append((level, app_name))
-            if level == 60:
+        def fake_pw(start, end, duration=0.4, steps=16, app_name='PipeWire ALSA [shairport-sync]'):
+            pw_calls.append((start, end, duration, app_name))
+            if end == 60:
                 return True
-            if sum(1 for lvl, _ in pw_calls if lvl == 100) == 1:
+            if sum(1 for _, e, _, _ in pw_calls if e == 100) == 1:
                 return False
             restored.set()
             return True
@@ -623,7 +646,7 @@ class TestHermesReceiver(unittest.TestCase):
              patch.object(hr, 'DUCK_DEVICE', None), \
              patch.object(hr, 'RESTORE_RETRY_INITIAL', 0.01), \
              patch.object(hr, 'RESTORE_RETRY_MAX', 0.02), \
-             patch.object(hr, 'set_pipewire_volume', side_effect=fake_pw), \
+             patch.object(hr, 'fade_pipewire', side_effect=fake_pw), \
              patch.object(hr, 'set_airplay_volume') as mock_http, \
              patch.object(hr, 'signal_ha', side_effect=fake_ha), \
              patch.object(hr, 'exit_flag', fake_exit, create=True):
@@ -640,9 +663,9 @@ class TestHermesReceiver(unittest.TestCase):
         self.assertEqual(
             pw_calls,
             [
-                (60, 'PipeWire ALSA [shairport-sync]'),
-                (100, 'PipeWire ALSA [shairport-sync]'),
-                (100, 'PipeWire ALSA [shairport-sync]'),
+                (100, 60, 0.3, 'PipeWire ALSA [shairport-sync]'),
+                (60, 100, 0.6, 'PipeWire ALSA [shairport-sync]'),
+                (60, 100, 0.6, 'PipeWire ALSA [shairport-sync]'),
             ],
         )
         mock_http.assert_not_called()
