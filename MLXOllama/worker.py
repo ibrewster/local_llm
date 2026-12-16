@@ -13,6 +13,7 @@ import re
 import traceback
 
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any, cast
 
 from mlx_vlm import generate, stream_generate, sample_utils
@@ -179,15 +180,155 @@ WEEKLY_STYLES = {
     ),
 }
 
+_GOODNIGHT_ANIMAL_CATEGORY = "Alaskan Animals"
+_GOODNIGHT_MAX_ANIMAL_STREAK = 2
+_GOODNIGHT_MAX_OTHER_STREAK = 6
+_GOODNIGHT_BOUNDARY_COOLDOWN = 15
+_GOODNIGHT_SHUFFLE_MAX_ATTEMPTS = 2000
+
+
+def _has_disallowed_goodnight_streak(
+    sequence: list[tuple[str, str, str]],
+    *,
+    max_animal_streak: int = _GOODNIGHT_MAX_ANIMAL_STREAK,
+    max_other_streak: int = _GOODNIGHT_MAX_OTHER_STREAK,
+) -> bool:
+    """Return True if any category exceeds its consecutive-day streak limit."""
+    run_category: str | None = None
+    run_length = 0
+    for category, _, _ in sequence:
+        if category == run_category:
+            run_length += 1
+        else:
+            run_category = category
+            run_length = 1
+        limit = (
+            max_animal_streak
+            if category == _GOODNIGHT_ANIMAL_CATEGORY
+            else max_other_streak
+        )
+        if run_length > limit:
+            return True
+    return False
+
+
+def _enforce_goodnight_boundary_cooldown(
+    deck: list[tuple[str, str, str]],
+    rng: random.Random,
+    forbidden_start: set[tuple[str, str]],
+    forbidden_end: set[tuple[str, str]],
+    cooldown: int,
+) -> None:
+    """Swap boundary slots in-place so items don't repeat soon across cycles."""
+    if cooldown <= 0:
+        return
+    n = len(deck)
+    for i in range(cooldown):
+        if (deck[i][0], deck[i][1]) in forbidden_start:
+            candidates = [
+                j
+                for j in range(cooldown, n)
+                if (deck[j][0], deck[j][1]) not in forbidden_start
+                and (j < n - cooldown or (deck[i][0], deck[i][1]) not in forbidden_end)
+            ]
+            if candidates:
+                j = rng.choice(candidates)
+                deck[i], deck[j] = deck[j], deck[i]
+
+    for i in range(n - cooldown, n):
+        if (deck[i][0], deck[i][1]) in forbidden_end:
+            candidates = [
+                j
+                for j in range(0, n - cooldown)
+                if (deck[j][0], deck[j][1]) not in forbidden_end
+                and (j >= cooldown or (deck[i][0], deck[i][1]) not in forbidden_start)
+            ]
+            if candidates:
+                j = rng.choice(candidates)
+                deck[i], deck[j] = deck[j], deck[i]
+
+
+@lru_cache(maxsize=8)
+def _goodnight_cycle_deck(
+    cycle: int,
+    pool: tuple[tuple[str, str, str], ...],
+) -> tuple[tuple[str, str, str], ...]:
+    """Build a deterministic shuffled deck for a single cycle of all items.
+
+    Even cycles depend only on their own seed. Odd cycles peek at the adjacent
+    even cycles so both streak limits and repeat cooldowns hold across every
+    cycle boundary in O(1) depth without persisting state to disk.
+    """
+    n = len(pool)
+    cooldown = min(_GOODNIGHT_BOUNDARY_COOLDOWN, n // 4)
+    tail_window = max(_GOODNIGHT_MAX_ANIMAL_STREAK, _GOODNIGHT_MAX_OTHER_STREAK)
+    rng = random.Random(f"goodnight-shuffle-v1:{cycle}")
+
+    if cycle % 2 == 0:
+        prev_tail: list[tuple[str, str, str]] = []
+        next_head: list[tuple[str, str, str]] = []
+        forbidden_start: set[tuple[str, str]] = set()
+        forbidden_end: set[tuple[str, str]] = set()
+    else:
+        prev_deck = _goodnight_cycle_deck(cycle - 1, pool)
+        next_deck = _goodnight_cycle_deck(cycle + 1, pool)
+        prev_tail = list(prev_deck[-tail_window:])
+        next_head = list(next_deck[:tail_window])
+        forbidden_start = (
+            {(cat, name) for cat, name, _ in prev_deck[-cooldown:]}
+            if cooldown > 0
+            else set()
+        )
+        forbidden_end = (
+            {(cat, name) for cat, name, _ in next_deck[:cooldown]}
+            if cooldown > 0
+            else set()
+        )
+
+    deck = list(pool)
+    for _ in range(_GOODNIGHT_SHUFFLE_MAX_ATTEMPTS):
+        deck = list(pool)
+        rng.shuffle(deck)
+        if cycle % 2 == 1:
+            _enforce_goodnight_boundary_cooldown(
+                deck, rng, forbidden_start, forbidden_end, cooldown
+            )
+        if not _has_disallowed_goodnight_streak(prev_tail + deck + next_head):
+            return tuple(deck)
+
+    return tuple(deck)
+
+
+def _pick_goodnight_item(
+    today: datetime.date,
+    content: dict[str, list[tuple[str, str]]] | None = None,
+) -> tuple[str, str, str]:
+    """Deterministically pick (category, item, description) for a calendar date.
+
+    Uses a stateless shuffle bag over all items uniformly (1/N per cycle),
+    avoiding 3+ consecutive animals (or 7+ consecutive objects) and preventing
+    quick repeats across cycle boundaries.
+    """
+    source = alaskan_content if content is None else content
+    pool = tuple(
+        (category, item_name, item_description)
+        for category, items in source.items()
+        for item_name, item_description in items
+    )
+    cycle, index = divmod(today.toordinal(), len(pool))
+    deck = _goodnight_cycle_deck(cycle, pool)
+    return deck[index]
+
+
 def _build_goodnight_request(prompt):
-    current_month = datetime.datetime.now().strftime("%B")
-    day_of_year = datetime.datetime.now().timetuple().tm_yday
+    now = datetime.datetime.now()
+    current_month = now.strftime("%B")
+    day_of_year = now.timetuple().tm_yday
 
-    category_pick = random.choice(list(alaskan_content.keys()))
+    category_pick, item_pick, item_description = _pick_goodnight_item(now.date())
     logging.info(f"Selected category for goodnight content: {category_pick}")
-    item_pick, item_description = random.choice(alaskan_content[category_pick])
 
-    today_name = datetime.datetime.now().strftime("%A")
+    today_name = now.strftime("%A")
     style_pick = WEEKLY_STYLES[today_name]
 
     logging.info(f"Selected item for goodnight content: {item_pick} - {item_description}")
@@ -317,8 +458,9 @@ def speak_thread(speak_queue):
                 )
                 thinking_state: dict[str, Any] = {}
                 if use_thinking:
+                    request_processor = opts.request_processor or opts.processor
                     with utils.tokenizer_lock:
-                        formatted_prompt = opts.processor.tokenizer.decode(opts.prompt_tokens)
+                        formatted_prompt = request_processor.tokenizer.decode(opts.prompt_tokens)
                     if _prompt_starts_in_thinking(formatted_prompt[-64:]):
                         thinking_state["in_thinking"] = True
 
@@ -388,6 +530,7 @@ class InferenceOptions:
     base_tokens: list
     model_name: str
     images: list | None = None
+    request_processor: Any = None
 
 async def setup_inference(
     message: list,
@@ -401,6 +544,7 @@ async def setup_inference(
         model_info = utils.loaded_models[config.MAIN_MODEL]
     model = model_info['model']
     processor = model_info['processor']
+    request_processor = utils.get_request_processor(model_info)
 
     cache, unprocessed_tokens, base_tokens = await get_cache(
         model_info, message, tools, thinking, images=images
@@ -414,6 +558,7 @@ async def setup_inference(
         base_tokens,
         model_info['name'],
         images,
+        request_processor,
     )
     
 def submit_inference(
@@ -438,23 +583,23 @@ def submit_inference(
     def thread_worker():
         model = opts.model
         processor = opts.processor
+        shared_processor = (
+            opts.request_processor is None
+            or opts.processor is opts.request_processor
+        )
         if cancel_event is not None and cancel_event.is_set():
             put(("", None, True, None))
             return
-        with utils.tokenizer_lock:
-            formatted_prompt = opts.processor.tokenizer.decode(opts.prompt_tokens)
+        if shared_processor:
+            with utils.tokenizer_lock:
+                formatted_prompt = processor.tokenizer.decode(opts.prompt_tokens)
+        else:
+            formatted_prompt = processor.tokenizer.decode(opts.prompt_tokens)
         cache = opts.cache
         base_tokens = opts.base_tokens
         try:
             with utils.mlx_inference_lock:
                 mx.random.seed(int(time.time()))
-                # stream_generate uses the shared tokenizer during its setup phase
-                # (encoding the prompt, thinking token, creating the detokenizer).
-                # Once the first token is yielded, it only uses a local detokenizer
-                # copy, so the shared tokenizer is no longer needed.
-                # Hold tokenizer_lock only until the first yield to protect the
-                # setup phase, then release it so other threads can encode/decode
-                # their prompts during the generation loop.
                 gen = stream_generate(
                     model,
                     processor,
@@ -465,13 +610,18 @@ def submit_inference(
                     max_tokens=max_tokens,
                     max_kv_size=max_kv_size
                 )
-                # Protect the setup phase where stream_generate uses the tokenizer
-                first_response = None
-                with utils.tokenizer_lock:
-                    first_response = next(gen)
-                # Generation loop uses only a local detokenizer copy;
-                # chain the first response with the rest to avoid duplicating put()
-                for response in itertools.chain((first_response,), gen):
+                if shared_processor:
+                    # Fallback when a caller/test shares one processor between
+                    # request handlers and the inference worker.
+                    with utils.tokenizer_lock:
+                        first_response = next(gen)
+                    responses = itertools.chain((first_response,), gen)
+                else:
+                    # Worker owns opts.processor exclusively on the single
+                    # Hermes_Thinker thread, so request handlers never block
+                    # behind prefill or generation.
+                    responses = gen
+                for response in responses:
                     if cancel_event is not None and cancel_event.is_set():
                         break
                     put((response.text, response.token, False, None))
@@ -520,7 +670,11 @@ def run_dummy_inference():
     """Run the fastest possible inference, just to keep things alive/in ram"""
     for mod_name, mod_info in utils.loaded_models.items():
         model = mod_info['model']
-        processor= mod_info['processor']
+        processor = mod_info['processor']
+        shared_processor = (
+            mod_info.get('request_processor') is None
+            or mod_info.get('request_processor') is processor
+        )
         t1 = time.time()
 
         WARMUP_PROMPT = """
@@ -528,11 +682,22 @@ def run_dummy_inference():
 Good morning! Today is a clear day with scheduled tasks. Please review the upcoming calendar events and summarize the weather forecast.
 """
 
-        def thread_worker():
+        def thread_worker(
+            model=model,
+            processor=processor,
+            shared_processor=shared_processor,
+        ):
             with utils.mlx_inference_lock:
-                # generate() uses the tokenizer internally to encode the prompt
-                # and set up the detokenizer. Protect it with tokenizer_lock.
-                with utils.tokenizer_lock:
+                if shared_processor:
+                    with utils.tokenizer_lock:
+                        generate(
+                            model,
+                            processor,
+                            prompt=WARMUP_PROMPT,
+                            max_tokens=1,
+                            verbose=False,
+                        )
+                else:
                     generate(
                         model,
                         processor,
@@ -615,7 +780,7 @@ async def _stream_tokens(
         )
 
         prompt_tokens=opts.prompt_tokens
-        tokenizer = opts.processor.tokenizer
+        tokenizer = (opts.request_processor or opts.processor).tokenizer
         with utils.tokenizer_lock:
             formatted_prompt = tokenizer.decode(prompt_tokens)
 
