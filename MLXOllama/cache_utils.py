@@ -165,13 +165,12 @@ async def get_cache(model_info, messages, tools, thinking:bool=True, images:list
         if cache is None:
             logging.info("Cache Miss (static)")
             cache = await factory_fn(model_info, first_prompt, tools)
+            static_caches[cache_hash] = cache
+            task = asyncio.create_task(_save_static_caches())
+            _background_tasks.add(task)
+            task.add_done_callback(_background_tasks.discard)
         else:
             logging.info("Cache Hit (static)")
-
-        static_caches[cache_hash] = cache  # Bump TTL
-        task = asyncio.create_task(_save_static_caches())
-        _background_tasks.add(task)
-        task.add_done_callback(_background_tasks.discard)
 
         unprocessed_tokens = encode_prompt(
             apply_template(messages[1:], True, num_images=len(images or []))
