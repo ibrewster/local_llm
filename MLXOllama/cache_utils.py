@@ -20,7 +20,7 @@ from mlx_vlm.apc import APCManager, DiskBlockStore
 from aiocache import cached
 from mlx_vlm.models import cache as vlm_cache
 
-from . import utils, config, mcp_client, apple_music
+from . import utils, config, mcp_client, apple_music, weather
 from .utils import inference_worker
 
 static_caches = {}
@@ -571,6 +571,27 @@ async def apple_music_cache_refresh_loop():
     while True:
         await refresh_apple_music_caches()
         await asyncio.sleep(config.APPLE_MUSIC_REFRESH_INTERVAL)
+
+
+async def refresh_local_weather_cache() -> bool:
+    """Proactively refresh the local NWS weather forecast cache."""
+    try:
+        await weather.refresh_local_weather()
+        return True
+    except Exception as e:
+        logging.error(f"Local weather cache refresh failed: {e}", exc_info=True)
+        return False
+
+
+async def local_weather_cache_refresh_loop():
+    """Background task that primes local weather on startup and refreshes after NWS Expires."""
+    retry_delay = 120.0
+    while True:
+        succeeded = await refresh_local_weather_cache()
+        next_refresh = weather.seconds_until_next_local_refresh()
+        sleep_seconds = next_refresh if succeeded else min(retry_delay, next_refresh)
+        logging.info(f"Next local weather cache refresh in {sleep_seconds / 60:.1f} min")
+        await asyncio.sleep(sleep_seconds)
 
 
 async def refresh_cache_background():

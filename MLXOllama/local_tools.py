@@ -30,8 +30,7 @@ import pytz
 
 from rapidfuzz import process, fuzz, utils
 
-from . import apple_music, config
-from .async_ttl_cache import async_ttl_cache
+from . import apple_music, config, weather
 from .config import BRAVE_SEARCH_API_KEY
 
 LOCAL_TOOLS = {}
@@ -909,41 +908,7 @@ async def local_entity_state(entity_ids: list[str]) -> str:
     return json.dumps(result, separators=(",", ":"))
 
 
-### Utilities for weather fetching####
-@async_ttl_cache(ttl=None, key_fn=lambda location, client: location)
-async def _geocode(location:str, client: httpx.AsyncClient)->tuple[float, float]:
-    """Geocode a location string to latitude and longitude."""
-    logging.warning(f"Geocode cache miss for {location}")
-    geo_url = f"https://nominatim.openstreetmap.org/search?q={location}&format=json&limit=1"
-    response = await client.get(geo_url)
-    response.raise_for_status()
-    data = response.json()
-    if not data:
-        raise ValueError(f"Location not found: {location}")
-
-    return float(data[0]["lat"]), float(data[0]["lon"])
-
-@async_ttl_cache(ttl=None, key_fn=lambda lat, lon, client: f"{lat:.3f},{lon:.3f}")
-async def _grid_forecast_url(lat: float, lon: float, client: httpx.AsyncClient) -> str:
-    logging.warning(f"Grid forecast cache miss for {lat:.3f},{lon:.3f}")
-    res = await client.get(f"https://api.weather.gov/points/{lat:.3f},{lon:.3f}", follow_redirects=True)
-    res.raise_for_status()
-    return res.json()["properties"]["forecast"]
-
-@async_ttl_cache(ttl=1200, key_fn=lambda forecast_url, client: forecast_url)
-async def _forecast_periods(forecast_url: str,client: httpx.AsyncClient) -> list:
-    logging.warning(f"Forecast cache miss for {forecast_url}")
-    res = await client.get(forecast_url)
-    res.raise_for_status()
-    return res.json()["properties"]["periods"]
-
-# Helper to strip the NWS fat
-def _trim_period(p):
-    return {
-        "time": p.get("name"), # e.g., "Saturday Night"
-        "forecast": p.get("detailedForecast")
-    }
-
+### Weather forecasting (cached local NWS happy path + remote Open-Meteo) ####
 @local_tool
 async def get_weather_forecast(
         latitude: float | None = None,
@@ -951,9 +916,9 @@ async def get_weather_forecast(
         *,
         location: str | None = None,
         timeframe: Literal["today", "tomorrow", "this weekend", "7 day"] = "today",
-):
-    """Retrieves real-time weather forecasts from the NWS for a specific sector.
-Use for current, daily, or weekend forecasts. Provide either latitude and longitude together, or location.
+) -> str:
+    """Retrieves real-time weather forecasts for a specific sector or location.
+Use for current, daily, weekend, or 7-day forecasts. Provide either latitude and longitude together, or location.
 Never provide only one coordinate or combine coordinates with location. Prefer latitude and longitude when known.
 
 The timeframe specifies which forecast period to retrieve.
@@ -967,61 +932,14 @@ The timeframe specifies which forecast period to retrieve.
 
     RETURNS
     -------
-    A JSON-encoded weather forecast.
+    A concise plain-text weather forecast (or JSON error object on failure).
     """
-    t0=time.time()
-    now = datetime.now() # Mar 19, 2026 (Thursday)
-
-    weather_headers = {"User-Agent": "Starfleet-Command-AVO-Assistant/1.0 (israel@MacStudio)"}
-    async with httpx.AsyncClient(timeout=20.0, headers=weather_headers, http2=True) as client:
-        if latitude is not None or longitude is not None:
-            if latitude is None or longitude is None:
-                return json.dumps({
-                    'result': "ERROR",
-                    'content': "Both latitude and longitude are required when using coordinates."
-                })
-            # Use direct coordinates (Highest Precision / Lowest Latency)
-            lat, lon = latitude, longitude
-        elif location:
-            # Geocode
-            try:
-                lat, lon = await _geocode(location,client)
-            except (ValueError, httpx.HTTPStatusError) as e:
-                return json.dumps({
-                    'result': "ERROR",
-                    'content': str(e)
-                })
-        else:
-            return json.dumps({
-                'result': "ERROR",
-                'content': "Provide either both latitude and longitude or a location."
-            })
-
-        #  Make sure lat/lon are numbers
-        lat = float(lat)
-        lon = float(lon)
-
-        try:
-            # 2. Get NWS Grid
-            forecast_url = await _grid_forecast_url(lat, lon,client)
-            # 3. Get Full Forecast (Next 7 days)
-            periods = await _forecast_periods(forecast_url,client)
-        except httpx.HTTPStatusError as e:
-            return json.dumps({'result': "ERROR", 'content': str(e)})
-
-    logging.info(f"Got weather forecast in {time.time()-t0:.2f} seconds")
-    if timeframe == "this weekend":
-        days_to_friday = (4 - now.weekday()) % 7
-        friday_date = (now + timedelta(days=days_to_friday)).date()
-        sunday_date = friday_date + timedelta(days=2)
-        return json.dumps([_trim_period(p) for p in periods if friday_date <=
-                            datetime.fromisoformat(p["startTime"]).date() <= sunday_date])
-
-    if timeframe == "today":
-        return json.dumps([_trim_period(p) for p in periods if
-                            datetime.fromisoformat(p["startTime"]).date() == now.date()])
-
-    return json.dumps([_trim_period(p) for p in periods[:6]]) # Default to 3 days (day/night pairs)
+    return await weather.get_forecast(
+        latitude=latitude,
+        longitude=longitude,
+        location=location,
+        timeframe=timeframe,
+    )
 
 ################ MUSIC PLAYBACK USING apple_music ########################
 

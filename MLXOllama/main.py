@@ -9,7 +9,7 @@ import quart
 import sounddevice as sd
 import soundfile as sf
 
-from . import app, speak_queue, tts_queue, config, utils, worker, cache_utils, mcp_client, apple_music
+from . import app, speak_queue, tts_queue, config, utils, worker, cache_utils, mcp_client, apple_music, weather
 from .common import images_from_messages, message_text, read_chat_request
 assert app is not None #because we couldn't be here if it was
 
@@ -440,11 +440,17 @@ async def startup():
         name="Apple_Music_Cache_Refresh"
     )
 
+    asyncio.create_task(
+        cache_utils.local_weather_cache_refresh_loop(),
+        name="Local_Weather_Cache_Refresh"
+    )
+
     logging.info("Started HA cache background refresh task")
 
 @app.after_serving
 async def shutdown():
     """Triggered once when the server stops."""
+    await weather.close_http_client()
     await mcp_client.MCP_CLIENT.close()
 
 
