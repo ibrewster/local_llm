@@ -99,7 +99,7 @@ async def get_cache(model_info, messages, tools, thinking:bool=True, images:list
 
     is_openwebui = OPENWEBUI_MARKER in first_prompt
 
-    processor = model_info["processor"]
+    processor = utils.get_request_processor(model_info)
     model = model_info["model"]
     model_name = model_info["name"]
 
@@ -109,15 +109,16 @@ async def get_cache(model_info, messages, tools, thinking:bool=True, images:list
         template_tools=None,
         **template_kwargs,
     ):
-        return apply_chat_template(
-            processor,
-            model.config,
-            prompt_messages,
-            tools=template_tools,
-            enable_thinking=thinking,
-            add_generation_prompt=add_generation_prompt,
-            **template_kwargs,
-        )
+        with utils.tokenizer_lock:
+            return apply_chat_template(
+                processor,
+                model.config,
+                prompt_messages,
+                tools=template_tools,
+                enable_thinking=thinking,
+                add_generation_prompt=add_generation_prompt,
+                **template_kwargs,
+            )
 
     def encode_prompt(encoder_text):
         # Keep the textual image placeholder intact. stream_generate passes
@@ -660,7 +661,7 @@ async def create_ha_cache(*_args, **_kwargs):
 
 async def _build_cache(model_info:dict, system_prompt:str, tools:list|None, user_prompt:str="", images:list|None=None, thinking:bool=False):
     model = model_info['model']
-    processor = model_info['processor']  # Use processor instead of tokenizer
+    processor = utils.get_request_processor(model_info)  # Use request-side processor
 
     user_content = []
     if images is not None:
@@ -673,14 +674,15 @@ async def _build_cache(model_info:dict, system_prompt:str, tools:list|None, user
         {"role": "user", "content": user_content}
     ]
 
-    prefix_str = apply_chat_template(
-        processor,
-        model.config,
-        prefix_messages,
-        tools=tools,
-        enable_thinking=thinking,
-        add_generation_prompt=True
-    )
+    with utils.tokenizer_lock:
+        prefix_str = apply_chat_template(
+            processor,
+            model.config,
+            prefix_messages,
+            tools=tools,
+            enable_thinking=thinking,
+            add_generation_prompt=True
+        )
 
     if images is not None:
         # Assumes images is a PIL Image or list of PIL Images

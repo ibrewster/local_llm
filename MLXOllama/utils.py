@@ -19,7 +19,12 @@ import mlx.core as mx
 
 from cachetools import TTLCache
 from mlx_vlm import sample_utils, load
-from mlx_vlm.utils import get_model_path as mlx_get_model_path, load_config
+from mlx_vlm.utils import (
+    get_model_path as mlx_get_model_path,
+    load_config,
+    load_image_processor,
+    load_processor,
+)
 from sentence_transformers import SentenceTransformer
 
 from . import config
@@ -31,9 +36,11 @@ embed_model = SentenceTransformer(EMBED_MODEL_NAME)
 
 cache_lock = Lock()
 # Hugging Face's fast tokenizer is backed by a Rust object whose mutable
-# internals cannot be borrowed by two threads at once.  The processor/tokenizer
-# is shared by the async request handlers and the inference worker, so protect
-# every tokenizer/processor operation that can touch it.
+# internals cannot be borrowed by two threads at once.  Each loaded model keeps
+# a dedicated `processor` for the single Hermes_Thinker worker thread and a
+# separate `request_processor` for request-side prompt formatting/tokenization.
+# This lock serializes request-side access (asyncio event loop + TTS_Worker)
+# without ever contending with MLX prompt prefill or generation on the worker.
 tokenizer_lock = threading.RLock()
 model_ready = {}
 loaded_models = {}
@@ -318,11 +325,23 @@ def is_tool_response_request(messages: list) -> bool:
         and "response_type" in last["content"]
     )
 
+def get_request_processor(model_info: dict):
+    """Return the request-side processor, falling back to the worker processor."""
+    return model_info.get("request_processor") or model_info["processor"]
+
+
 def load_model(name, path):
     logging.info(f"Loading {name}")
     model_path = mlx_get_model_path(path)
     model, processor = load(str(model_path))
     model_config = load_config(model_path)
+
+    # Load an independent processor/tokenizer instance for request-side prompt
+    # preparation so request handlers never block behind worker prefill.
+    request_processor = load_processor(model_path, add_detokenizer=False)
+    request_image_processor = load_image_processor(model_path)
+    if request_image_processor is not None:
+        request_processor.image_processor = request_image_processor
 
     model_bytes = sum(
         x.nbytes
@@ -333,6 +352,7 @@ def load_model(name, path):
     loaded_models[name] = {
         "model": model,
         "processor": processor,
+        "request_processor": request_processor,
         "config": model_config,
         "repo_id": path,
         "model_path": model_path,
