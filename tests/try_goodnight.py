@@ -1,4 +1,4 @@
-"""Manual "try me" script for the bedtime poem generation in MLXOllama.worker.gen_goodnight.
+"""Manual "try me" script for the bedtime poem generation in MLXOllama.goodnight.gen_goodnight.
 
 Runs the same request as gen_goodnight, but prints the LLM output instead of sending it to TTS.
 Not collected by pytest (filename doesn't match test_*.py).
@@ -22,6 +22,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from MLXOllama import config, utils, worker
+from MLXOllama import goodnight
 
 DEFAULT_FORECAST = "Low of -12°F, high of 3°F. Light snow in the morning, clearing to partly cloudy skies by afternoon."
 
@@ -30,7 +31,7 @@ def try_gen_goodnight(forecast=DEFAULT_FORECAST, aurora_alert=False, day_of_week
     """Generate a goodnight poem and print it.
 
     day_of_week (e.g. "Monday") makes the goodnight code think today is the next occurrence of that day,
-    by monkeypatching datetime.datetime.now in the worker module only.
+    by monkeypatching datetime.datetime.now in the goodnight module only.
     """
     # Load the models if we aren't running inside the full app
     if config.MAIN_MODEL not in utils.loaded_models:
@@ -47,7 +48,7 @@ def try_gen_goodnight(forecast=DEFAULT_FORECAST, aurora_alert=False, day_of_week
         def now(cls, tz=None):
             return fake_now
 
-    # Replace worker's "datetime" name only, so nothing outside worker.py sees the fake date
+    # Replace goodnight's "datetime" name only, so nothing outside goodnight.py sees the fake date
     fake_datetime_module = types.SimpleNamespace(**{**vars(datetime), "datetime": _FakeDatetime})
 
     tomorrow_name = (fake_now + datetime.timedelta(days=1)).strftime("%A")
@@ -59,8 +60,8 @@ Tomorrow is {tomorrow_name}.
 Tomorrow's forecast: {forecast}
 {aurora_line}"""
 
-    with mock.patch.dict(vars(worker), {"datetime": fake_datetime_module}):
-        message, sampler = worker._build_goodnight_request(prompt)
+    with mock.patch.dict(vars(goodnight), {"datetime": fake_datetime_module}):
+        message, sampler = goodnight._build_goodnight_request(prompt)
 
     # Print the full user message, so the selected POEM_STYLE can be verified
     print(f"PROMPT:\n{message[1]['content']}\n\nRESPONSE:")

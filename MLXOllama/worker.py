@@ -20,21 +20,7 @@ import mlx.core as mx
 from . import utils, config, local_tools, tts_queue, cache_utils, mcp_client
 from .cache_utils import get_cache
 from .common import message_text
-from .goodnight import (  # noqa: F401 — re-exported for backward compatibility
-    alaskan_content,
-    WEEKLY_STYLES,
-    _GOODNIGHT_ANIMAL_CATEGORY,
-    _GOODNIGHT_MAX_ANIMAL_STREAK,
-    _GOODNIGHT_MAX_OTHER_STREAK,
-    _GOODNIGHT_BOUNDARY_COOLDOWN,
-    _GOODNIGHT_SHUFFLE_MAX_ATTEMPTS,
-    _has_disallowed_goodnight_streak,
-    _enforce_goodnight_boundary_cooldown,
-    _goodnight_cycle_deck,
-    _pick_goodnight_item,
-    _build_goodnight_request,
-    gen_goodnight,
-)
+from .goodnight import gen_goodnight
 from .tool_call_parsing import parse_tool_calls
 from .utils import inference_worker
 
