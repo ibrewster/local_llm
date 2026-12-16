@@ -243,6 +243,10 @@ AIRPLAY_UPDATE = r'''function run(argv) {
 PLAY_TRACKS = r'''on run argv
   set playlistName to item 1 of argv
   set inputPath to item 2 of argv
+  set shuffleFlag to false
+  if (count of argv) >= 3 then
+    set shuffleFlag to (item 3 of argv is "true")
+  end if
   set inputText to read (POSIX file inputPath) as «class utf8»
   set savedDelimiters to AppleScript's text item delimiters
   set AppleScript's text item delimiters to linefeed
@@ -267,7 +271,10 @@ PLAY_TRACKS = r'''on run argv
       delete playlistRef
       return "0"
     end if
-    set shuffle enabled to false
+    set shuffle enabled to shuffleFlag
+    if shuffleFlag then
+      set shuffle mode to songs
+    end if
     play playlistRef
   end tell
   return addedCount as text

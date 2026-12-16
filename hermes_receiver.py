@@ -32,6 +32,7 @@ import sounddevice as sd
 import receiver_config
 
 AIRPLAY_ID = getattr(receiver_config, "AIRPLAY_ID", None)
+AIRPLAY_API_URL = getattr(receiver_config, "AIRPLAY_API_URL", "http://10.27.81.2:11434")
 CLIENT_ID = getattr(receiver_config, "CLIENT_ID", None)
 DUCK_BACKEND = getattr(receiver_config, "DUCK_BACKEND", "airplay")
 DUCK_DEVICE = getattr(receiver_config, "DUCK_DEVICE", None)
@@ -405,7 +406,7 @@ def set_airplay_volume(level):
     if AIRPLAY_ID is None:
         return False
 
-    url = f"http://10.27.81.2:8181/airplay_devices/{quote(AIRPLAY_ID, safe='')}/volume"
+    url = f"{AIRPLAY_API_URL.rstrip('/')}/airplay_devices/{quote(AIRPLAY_ID, safe='')}/volume"
     payload_bytes = urllib.parse.urlencode({"level": level}).encode('utf-8')
     
     req = urllib.request.Request(url, data=payload_bytes, method='PUT')

@@ -670,5 +670,38 @@ class TestHermesReceiver(unittest.TestCase):
         )
         mock_http.assert_not_called()
 
+    def test_set_airplay_volume_uses_mlxollama_endpoint(self):
+        import hermes_receiver as hr
+        captured = {}
+
+        class _FakeResponse:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def fake_urlopen(req, timeout=None):
+            captured["url"] = req.full_url
+            captured["method"] = req.get_method()
+            captured["data"] = req.data
+            captured["content_type"] = req.get_header("Content-type")
+            return _FakeResponse()
+
+        with patch.object(hr, 'AIRPLAY_ID', 'Israel’s Mac Studio'), \
+             patch.object(hr, 'AIRPLAY_API_URL', 'http://10.27.81.2:11434'), \
+             patch.object(hr.urllib.request, 'urlopen', side_effect=fake_urlopen):
+            self.assertTrue(hr.set_airplay_volume(60))
+
+        self.assertEqual(
+            captured["url"],
+            "http://10.27.81.2:11434/airplay_devices/Israel%E2%80%99s%20Mac%20Studio/volume",
+        )
+        self.assertEqual(captured["method"], "PUT")
+        self.assertEqual(captured["data"], b"level=60")
+        self.assertEqual(captured["content_type"], "application/x-www-form-urlencoded")
+
 if __name__ == '__main__':
     unittest.main()

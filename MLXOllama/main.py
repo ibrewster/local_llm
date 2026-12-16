@@ -9,9 +9,45 @@ import quart
 import sounddevice as sd
 import soundfile as sf
 
-from . import app, speak_queue, tts_queue, config, utils, worker, cache_utils, mcp_client
+from . import app, speak_queue, tts_queue, config, utils, worker, cache_utils, mcp_client, apple_music
 from .common import images_from_messages, message_text, read_chat_request
 assert app is not None #because we couldn't be here if it was
+
+
+@app.route("/airplay_devices/<path:device_id>/volume", methods=["PUT"])
+async def set_airplay_device_volume(device_id: str):
+    """Set an AirPlay output's volume (0-100), compatible with apple-music-custom."""
+    raw_level = None
+    form = await quart.request.form
+    if "level" in form:
+        raw_level = form.get("level")
+    else:
+        data = await quart.request.get_json(silent=True)
+        if isinstance(data, dict):
+            raw_level = data.get("level")
+
+    if raw_level is None or isinstance(raw_level, (bool, float)):
+        return quart.jsonify({"error": "level must be an integer from 0 to 100"}), 400
+    try:
+        level = int(raw_level)
+    except (TypeError, ValueError):
+        return quart.jsonify({"error": "level must be an integer from 0 to 100"}), 400
+    if not 0 <= level <= 100:
+        return quart.jsonify({"error": "level must be an integer from 0 to 100"}), 400
+
+    try:
+        device = await asyncio.to_thread(
+            apple_music.set_airplay_device_volume, device_id, level
+        )
+    except ValueError as exc:
+        return quart.jsonify({"error": str(exc)}), 400
+    except apple_music.MusicNotFoundError as exc:
+        return quart.jsonify({"error": str(exc)}), 404
+    except apple_music.MusicError as exc:
+        app.logger.error(f"Failed to set AirPlay volume for {device_id!r}: {exc}")
+        return quart.jsonify({"error": str(exc)}), 500
+
+    return quart.jsonify(device), 200
 
 
 @app.route("/speak", methods=["POST"])
@@ -400,8 +436,8 @@ async def startup():
     )
     
     asyncio.create_task(
-        cache_utils.itunes_cache_refresh(),
-        name="iTunes cache refresh"
+        cache_utils.apple_music_cache_refresh_loop(),
+        name="Apple_Music_Cache_Refresh"
     )
 
     logging.info("Started HA cache background refresh task")

@@ -1,3 +1,4 @@
+import asyncio
 import json
 import inspect
 import logging
@@ -23,14 +24,13 @@ from typing import (
     get_type_hints,
 )
 from uuid import UUID
-from urllib.parse import quote
 
 import httpx
 import pytz
 
 from rapidfuzz import process, fuzz, utils
 
-from . import config
+from . import apple_music, config
 from .async_ttl_cache import async_ttl_cache
 from .config import BRAVE_SEARCH_API_KEY
 
@@ -1023,8 +1023,71 @@ The timeframe specifies which forecast period to retrieve.
 
     return json.dumps([_trim_period(p) for p in periods[:6]]) # Default to 3 days (day/night pairs)
 
-################ MUSIC PLAYBACK USING apple-music-custom ########################
-from .config import ITUNES_URL
+################ MUSIC PLAYBACK USING apple_music ########################
+
+def _collect_all_library_items(fetch_fn, key: str, page_size: int = 10_000) -> list[dict[str, Any]]:
+    """Read all items for a paginated apple_music listing from its cached library."""
+    items: list[dict[str, Any]] = []
+    offset = 0
+    while True:
+        page = fetch_fn(offset=offset, limit=page_size)
+        batch = page.get(key, [])
+        items.extend(batch)
+        if not batch or len(items) >= page.get("total", 0):
+            break
+        offset += len(batch)
+    return items
+
+
+def _search_music_sync(query: str, limit: int) -> dict[str, list[dict[str, Any]]]:
+    results: dict[str, list[dict[str, Any]]] = {
+        "albums": [],
+        "artists": [],
+        "tracks": [],
+    }
+    if not isinstance(query, str) or not query.strip() or limit <= 0:
+        return results
+
+    albums = _collect_all_library_items(apple_music.list_albums, "albums")
+    if albums:
+        album_choices = {idx: album["name"] for idx, album in enumerate(albums)}
+        album_matches = process.extract(
+            query,
+            album_choices,
+            scorer=fuzz.WRatio,
+            processor=utils.default_process,
+            limit=limit,
+        )
+        for _title, score, idx in album_matches:
+            if score > 55:
+                item = dict(albums[idx])
+                item["confidence"] = round(score)
+                results["albums"].append(item)
+
+    artists = _collect_all_library_items(apple_music.list_artists, "artists")
+    if artists:
+        artist_choices = {idx: artist["name"] for idx, artist in enumerate(artists)}
+        artist_matches = process.extract(
+            query,
+            artist_choices,
+            scorer=fuzz.WRatio,
+            processor=utils.default_process,
+            limit=limit,
+        )
+        for _name, score, idx in artist_matches:
+            if score > 55:
+                item = dict(artists[idx])
+                item["confidence"] = round(score)
+                results["artists"].append(item)
+
+    track_data = apple_music.search_library(query, media_type="track", limit=limit)
+    for track in track_data.get("tracks", []):
+        item = dict(track)
+        item["confidence"] = 80
+        results["tracks"].append(item)
+
+    return results
+
 
 @local_tool
 async def get_current_playback() -> str:
@@ -1039,56 +1102,24 @@ async def get_current_playback() -> str:
     The current playback state as a JSON object.
     """
     try:
-        async with httpx.AsyncClient(timeout=6.0) as client:
-            resp = await client.get(
-                f"{ITUNES_URL.rstrip('/')}/now_playing"
+        data = await asyncio.to_thread(apple_music.get_current_state)
+        player_state = data.get("player_state", "stopped")
+        if player_state in ("playing", "paused") and data.get("name"):
+            summary = (
+                f"{player_state.capitalize()}: {data.get('name')} by {data.get('artist')} "
+                f"from {data.get('album')}"
             )
-            resp.raise_for_status()
-            data = resp.json()
-
-            # Optional: Add a human-friendly summary for the LLM
-            if data and isinstance(data, dict):
-                state = data.get("state", "stopped")
-                track = data.get("track", {})
-
-                if track and state in ("playing", "paused"):
-                    summary = f"{state.capitalize()}: {track.get('name')} by {track.get('artist')} " \
-                              f"from {track.get('album')}"
-                else:
-                    summary = "Nothing is currently playing."
-
-                data["friendly_summary"] = summary  # helpful for LLM reasoning
-
-            return json.dumps(data)
-
-    except httpx.HTTPStatusError as e:
-        if e.response.status_code == 404:
-            return json.dumps(
-                {"state": "stopped", "friendly_summary": "Nothing is currently playing."}
-            )
-        return json.dumps({"error": f"HTTP error: {e}"})
+        else:
+            summary = "Nothing is currently playing."
+        data["friendly_summary"] = summary
+        return json.dumps(data)
     except Exception as e:
+        logging.warning(f"Failed to get current playback: {e}")
         return json.dumps({"error": f"Failed to get current playback: {str(e)}"})
 
 
-async def _set_shuffle(enable: bool):
-    """
-    Internal helper to set shuffle mode via PUT /shuffle. The body must be 'mode=songs' to enable or 'mode=off' to disable.
-
-    PARAMETERS
-    ----------
-    enable (bool): Whether shuffle mode should be enabled.
-
-    RETURNS
-    -------
-    None.
-    """
-    mode = "songs" if enable else "off"
-    async with httpx.AsyncClient() as client:
-        await client.put(f"{ITUNES_URL}/shuffle", data={"mode": mode})
-
 @local_tool
-async def pause_music():
+async def pause_music() -> str:
     """
     Pauses the music. You MUST call this every time a user asks to pause or stop the music
 
@@ -1098,15 +1129,18 @@ async def pause_music():
 
     RETURNS
     -------
-    The server response.
+    JSON status confirmation.
     """
-    async with httpx.AsyncClient() as client:
-        response = await client.put(f"{ITUNES_URL}/pause")
-        response.raise_for_status()
-        return response.text
+    try:
+        await asyncio.to_thread(apple_music.pause)
+        return json.dumps({"status": "paused"})
+    except apple_music.MusicError as e:
+        logging.warning(f"Failed to pause music: {e}")
+        return json.dumps({"error": str(e)})
+
 
 @local_tool
-async def list_playlists():
+async def list_playlists() -> str:
     """
     Retrieves all playlists from the library. Call this tool first to find the 'id' of a playlist when the user refers to one by name or to answer questions about available playlists. Returns a list of playlist objects with 'id' and 'name' properties.
 
@@ -1118,31 +1152,16 @@ async def list_playlists():
     -------
     A list of playlist objects.
     """
-    async with httpx.AsyncClient() as client:
-        response = await client.get(f"{ITUNES_URL}/playlists")
-        response.raise_for_status()
-        return response.text
+    try:
+        playlists = await asyncio.to_thread(apple_music.list_playlists)
+        return json.dumps(playlists)
+    except apple_music.MusicError as e:
+        logging.warning(f"Failed to list playlists: {e}")
+        return json.dumps({"error": str(e)})
 
-async def list_albums(offset: int = 0, limit: int = 100):
-    """
-    Retrieves all albums from the library.
-
-    PARAMETERS
-    ----------
-    offset (int): The offset to use when listing albums.
-    limit (int): The number of albums to return in the result set.
-
-    RETURNS
-    -------
-    A list of album objects.
-    """
-    async with httpx.AsyncClient() as client:
-        response = await client.get(f"{ITUNES_URL}/library/albums", params={"offset": offset, 'limit': limit,})
-        response.raise_for_status()
-        return response.text
 
 @local_tool
-async def search_music(query: str, limit: int = 10):
+async def search_music(query: str, limit: int = 10) -> str:
     """Searches the library for albums, artists, or specific tracks. Use this as the
     primary tool for finding music when the exact title is unknown or to verify metadata.
     IMPORTANT:Search using exactly one criterion: a track name, album name, or artist name.
@@ -1158,67 +1177,16 @@ async def search_music(query: str, limit: int = 10):
     -------
     Matching albums, artists, and tracks.
     """
-    from . import cache_utils
-    results = {
-        'albums': [],
-        'artists': [],
-        'tracks': [],
-    }
-
-    if cache_utils.itunes_cache.get('albums'):
-        album_matches = process.extract(
-            query,
-            cache_utils.itunes_cache['albums'].keys(),
-            scorer=fuzz.WRatio,
-            processor=utils.default_process,
-            limit=limit,
-        )
-        for title, score, _ in album_matches:
-            if score > 55:
-                item = dict(cache_utils.itunes_cache['albums'][title])
-                item['confidence'] = round(score)
-                results['albums'].append(item)
-
-    if cache_utils.itunes_cache.get('artists'):
-        artist_matches = process.extract(
-            query,
-            cache_utils.itunes_cache['artists'].keys(),
-            scorer=fuzz.WRatio,
-            processor=utils.default_process,
-            limit=limit,
-        )
-        for name, score, _ in artist_matches:
-            if score > 55:
-                item = dict(cache_utils.itunes_cache['artists'][name])
-                item['confidence'] = round(score)
-                results['artists'].append(item)
-
     try:
-        async with httpx.AsyncClient(timeout=8.0) as client:
-            resp = await client.get(
-                "http://localhost:8181/library/search",
-                params={"q": query}
-            )
-            resp.raise_for_status()
-            track_data = resp.json()   # Expecting a list of track dicts
-
-            # Add type + confidence so everything is consistent
-            for track in track_data['tracks']:  # adjust limit as needed
-                item = dict(track)
-                item['confidence'] = 80
-                results['tracks'].append(item)
-
-    except httpx.HTTPError as e:
-        print(f"Track search to server failed: {e}")
-        # results['tracks'] stays empty — LLM can still use album/artist matches
-    except Exception as e:
-        print(f"Unexpected error in track search: {e}")
-
-    return json.dumps(results)
+        results = await asyncio.to_thread(_search_music_sync, query, limit)
+        return json.dumps(results)
+    except apple_music.MusicError as e:
+        logging.warning(f"Apple Music search failed: {e}")
+        return json.dumps({"error": str(e)})
 
 
 @local_tool
-async def play_track(track_id: str):
+async def play_track(track_id: str) -> str:
     """
     Plays a single track by its persistent ID. If the ID is unknown, call search_music first.
 
@@ -1228,15 +1196,18 @@ async def play_track(track_id: str):
 
     RETURNS
     -------
-    The server response.
+    JSON status confirmation.
     """
-    async with httpx.AsyncClient() as client:
-        response = await client.put(f"{ITUNES_URL}/library/tracks/{track_id}/play")
-        response.raise_for_status()
-        return response.text
+    try:
+        await asyncio.to_thread(apple_music.play_track, track_id)
+        return json.dumps({"status": "playing", "track_id": track_id})
+    except apple_music.MusicError as e:
+        logging.warning(f"Failed to play track {track_id!r}: {e}")
+        return json.dumps({"error": str(e)})
+
 
 @local_tool
-async def play_playlist(playlist_id: str, shuffle: bool = False):
+async def play_playlist(playlist_id: str, shuffle: bool = False) -> str:
     """
     Plays a playlist by ID. Use list_playlists first to resolve a name to an ID. Support optional shuffling.
 
@@ -1247,16 +1218,22 @@ async def play_playlist(playlist_id: str, shuffle: bool = False):
 
     RETURNS
     -------
-    The server response.
+    JSON status confirmation.
     """
-    await _set_shuffle(shuffle)
-    async with httpx.AsyncClient() as client:
-        response = await client.put(f"{ITUNES_URL}/playlists/{playlist_id}/play")
-        response.raise_for_status()
-        return response.text
+    def _play_playlist_sync() -> None:
+        apple_music.set_shuffle("songs" if shuffle else "off")
+        apple_music.play_playlist(playlist_id)
+
+    try:
+        await asyncio.to_thread(_play_playlist_sync)
+        return json.dumps({"status": "playing", "playlist_id": playlist_id, "shuffle": shuffle})
+    except (apple_music.MusicError, ValueError) as e:
+        logging.warning(f"Failed to play playlist {playlist_id!r}: {e}")
+        return json.dumps({"error": str(e)})
+
 
 @local_tool
-async def play_album(artist_name: str, album_name: str, shuffle: bool = False):
+async def play_album(artist_name: str, album_name: str, shuffle: bool = False) -> str:
     """
     Plays a specific album. Requires exact artist and album names, as returned by search_music. Use search_music first to get the exact names.
 
@@ -1268,19 +1245,23 @@ async def play_album(artist_name: str, album_name: str, shuffle: bool = False):
 
     RETURNS
     -------
-    The server response.
+    JSON status confirmation.
     """
-    await _set_shuffle(shuffle)
-    # quote() ensures spaces/special characters are safe for the URI path
-    safe_artist = quote(artist_name, safe='')
-    safe_album = quote(album_name, safe='')
-    async with httpx.AsyncClient() as client:
-        response = await client.put(f"{ITUNES_URL}/library/albums/{safe_artist}/{safe_album}/play")
-        response.raise_for_status()
-        return response.text
+    try:
+        await asyncio.to_thread(apple_music.play_album, artist_name, album_name, shuffle=shuffle)
+        return json.dumps({
+            "status": "playing",
+            "artist": artist_name,
+            "album": album_name,
+            "shuffle": shuffle,
+        })
+    except (apple_music.MusicError, ValueError) as e:
+        logging.warning(f"Failed to play album {album_name!r} by {artist_name!r}: {e}")
+        return json.dumps({"error": str(e)})
+
 
 @local_tool
-async def play_artist(artist_name: str, shuffle: bool = True):
+async def play_artist(artist_name: str, shuffle: bool = True) -> str:
     """
     Plays all tracks by a specific artist. Defaults to shuffle mode.
 
@@ -1291,14 +1272,18 @@ async def play_artist(artist_name: str, shuffle: bool = True):
 
     RETURNS
     -------
-    The server response.
+    JSON status confirmation.
     """
-    await _set_shuffle(shuffle)
-    safe_artist = quote(artist_name, safe='')
-    async with httpx.AsyncClient() as client:
-        response = await client.put(f"{ITUNES_URL}/library/artists/{safe_artist}/play")
-        response.raise_for_status()
-        return response.text
+    try:
+        await asyncio.to_thread(apple_music.play_artist, artist_name, shuffle=shuffle)
+        return json.dumps({
+            "status": "playing",
+            "artist": artist_name,
+            "shuffle": shuffle,
+        })
+    except (apple_music.MusicError, ValueError) as e:
+        logging.warning(f"Failed to play artist {artist_name!r}: {e}")
+        return json.dumps({"error": str(e)})
 
 
 @local_tool

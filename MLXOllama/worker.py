@@ -683,6 +683,7 @@ async def _stream_tokens(
 
 _THINKING_START_TAGS = ("<think>", "<|channel>")
 _THINKING_END_TAGS = ("</think>", "<channel|>")
+_SILENCE_TAG_RE = re.compile(r"<\s*silence\s*/?\s*>", re.IGNORECASE)
 
 
 def _partial_tag_length(text: str, tags: tuple[str, ...]) -> int:
@@ -812,6 +813,9 @@ async def generate_stream(stream, model_info, msg_history, options,
 
     last_remaining_calls = None
     last_cleaned_text = None
+    is_ha_request = bool(msg_history) and cache_utils.HA_MARKER in message_text(msg_history[0].get("content", ""))
+    silence_detected = False
+    emitted_content = False
 
     for iteration in range(config.MAX_TOOL_CALLS):
         t2 = time.time()
@@ -819,13 +823,15 @@ async def generate_stream(stream, model_info, msg_history, options,
         stats = {}
         iteration_state = state if iteration == 0 else {}
         tool_call_detected = False
+        silence_detected = False
+        emitted_content = False
         buffer = ""
         unicode_buf = ""
         first_token = True
         thinking_state: dict[str, Any] = {}
 
         # Detect Home Assistant requests for priority queuing
-        is_ha = cache_utils.HA_MARKER in message_text(msg_history[0].get("content", ""))
+        is_ha = is_ha_request
 
         try:
             async for token, done, stats in _stream_tokens(
@@ -851,15 +857,30 @@ async def generate_stream(stream, model_info, msg_history, options,
 
                 full_text += token
 
-                if tool_call_detected:
+                if tool_call_detected or silence_detected:
                     continue
     
-                # See if we have a tool call. If so, stop streaming and accumulate tool calls
+                # On HA requests, briefly hold a leading quote/backtick in case it wraps <silence>
+                if is_ha and not emitted_content and not buffer and token and token.strip() in ("'", '"', "`"):
+                    buffer = token
+                    continue
+
+                # See if we have a tool call or HA silence sentinel. If so, stop streaming.
                 if buffer or "<" in token:
+                    if not token and not done:
+                        continue
                     buffer += token
-                    if ">" in buffer:
+                    if "<" not in buffer:
+                        # Held quote/backtick was not followed by a tag; flush it now
+                        token = buffer
+                        buffer = ""
+                    elif ">" in buffer:
                         if "<tool_call>" in buffer or "<|tool_call>" in buffer:
                             tool_call_detected = True
+                            continue
+                        elif is_ha and _SILENCE_TAG_RE.search(buffer):
+                            silence_detected = True
+                            buffer = ""
                             continue
     
                         # Clean up Gemma 4 output
@@ -882,7 +903,14 @@ async def generate_stream(stream, model_info, msg_history, options,
                     else:
                         continue  # still accumulating, don't stream yet
     
-                if not tool_call_detected and stream: # and not done:
+                if not tool_call_detected and not silence_detected and stream: # and not done:
+                    if not token and not done:
+                        continue
+                    if done and is_ha and not emitted_content:
+                        # Defer empty done chunk so HA receives a valid whitespace-only silent reply below
+                        continue
+                    if token:
+                        emitted_content = True
                     chunk = {
                         "model": model_name,
                         "done": done
@@ -909,6 +937,15 @@ async def generate_stream(stream, model_info, msg_history, options,
 
         if tool_calls is None and "tool_call" in full_text:
             logging.warning(f"Tool call markers found in response but parsing returned None. Raw text: {full_text[:500]}")
+
+        if is_ha and not tool_calls and (
+            silence_detected
+            or _SILENCE_TAG_RE.search(full_text)
+            or not full_text.strip()
+        ):
+            logging.info("HA silence sentinel or empty reply detected; returning silent response")
+            silence_detected = True
+            full_text = " "
 
         if not tool_calls or is_gen:
             break
@@ -993,11 +1030,19 @@ async def generate_stream(stream, model_info, msg_history, options,
         new_key = hash(tuple(state.get('context', [])))
         utils.conversation_store[new_key] = msg_history
         if stream:
+            if silence_detected and not emitted_content:
+                yield json.dumps({"model": model_name, "done": False, "response": " "}) + "\n"
             yield json.dumps({"response": "", **stats_fields}) + "\n"
         else:
             yield json.dumps({"response": full_text, "context": state.get('context', []), **stats_fields}) + "\n"
     else:
         if stream:
+            if silence_detected and not emitted_content:
+                yield json.dumps({
+                    "model": model_name,
+                    "done": False,
+                    "message": {"role": "assistant", "content": " "},
+                }) + "\n"
             yield json.dumps({"message": {"role": "assistant", "content": ""}, **stats_fields}) + "\n"
         else:
             yield json.dumps({"message": assistant_resp, **stats_fields}) + "\n"

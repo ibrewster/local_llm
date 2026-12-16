@@ -26,6 +26,7 @@ their respective caches individually).
 from __future__ import annotations
 
 import json
+import logging
 import math
 import re
 import subprocess
@@ -37,7 +38,6 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
 from cachetools import TTLCache
-from cachetools.func import ttl_cache
 
 if __package__:
     from . import _apple_music_automation as _as
@@ -80,6 +80,7 @@ _PLAYLIST_TRACK_ARRAYS = (
     "ids", "names", "artists", "albumArtists", "albums", "mediaKinds",
 )
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
+logger = logging.getLogger(__name__)
 
 
 def _run_osascript(script: str, *arguments: str, language: str | None = None) -> str:
@@ -88,6 +89,7 @@ def _run_osascript(script: str, *arguments: str, language: str | None = None) ->
     if language:
         command.extend(["-l", language])
     command.extend(["-e", script, *arguments])
+    started = time.monotonic()
     try:
         completed = subprocess.run(
             command,
@@ -97,10 +99,29 @@ def _run_osascript(script: str, *arguments: str, language: str | None = None) ->
             timeout=_APPLESCRIPT_TIMEOUT,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
+        logger.warning(
+            "Apple Music osascript (%s) failed after %.2fs: %s",
+            language or "AppleScript",
+            time.monotonic() - started,
+            exc,
+        )
         raise MusicError(f"Could not run Apple Music automation: {exc}") from exc
+    elapsed = time.monotonic() - started
     if completed.returncode:
         detail = (completed.stderr or completed.stdout).strip()
+        logger.warning(
+            "Apple Music osascript (%s) exited %d after %.2fs: %s",
+            language or "AppleScript",
+            completed.returncode,
+            elapsed,
+            detail or "(no output)",
+        )
         raise MusicError(detail or f"osascript exited with status {completed.returncode}")
+    logger.debug(
+        "Apple Music osascript (%s) completed in %.3fs",
+        language or "AppleScript",
+        elapsed,
+    )
     return completed.stdout.strip()
 
 
@@ -213,13 +234,11 @@ def _decode_library_tracks(output: str) -> list[dict[str, Any]]:
     return tracks
 
 
-@ttl_cache(
+_LIBRARY_CACHE: TTLCache[str, tuple[dict[str, Any], ...]] = TTLCache(
     maxsize=1,
     ttl=_LIBRARY_CACHE_TTL,
     timer=lambda: _library_cache_now(),
 )
-def _cached_library_tracks() -> tuple[dict[str, Any], ...]:
-    return tuple(_decode_library_tracks(_call_javascript(_as.FETCH_LIBRARY)))
 
 
 def _copy_tracks(tracks: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
@@ -233,7 +252,19 @@ def _fetch_tracks() -> Sequence[Mapping[str, Any]]:
     returned slice via ``_copy_tracks``.
     """
     with _LIBRARY_CACHE_LOCK:
-        return _cached_library_tracks()
+        cached = _LIBRARY_CACHE.get("tracks")
+        if cached is not None:
+            return cached
+        logger.info("Fetching Apple Music library from Music.app (cache miss)")
+        started = time.monotonic()
+        tracks = tuple(_decode_library_tracks(_call_javascript(_as.FETCH_LIBRARY)))
+        _LIBRARY_CACHE["tracks"] = tracks
+        logger.info(
+            "Fetched %d Apple Music tracks from Music.app in %.2fs",
+            len(tracks),
+            time.monotonic() - started,
+        )
+        return tracks
 
 
 def clear_playlist_cache() -> None:
@@ -241,36 +272,57 @@ def clear_playlist_cache() -> None:
     with _PLAYLIST_CACHE_LOCK:
         _PLAYLIST_CACHE.clear()
         _PLAYLIST_NAMES_CACHE.clear()
+    logger.debug("Cleared Apple Music playlist cache")
 
 
 def clear_artwork_cache() -> None:
     """Invalidate cached album, artist, and playlist artwork bytes."""
     with _ARTWORK_CACHE_LOCK:
         _ARTWORK_CACHE.clear()
+    logger.debug("Cleared Apple Music artwork cache")
 
 
 def clear_library_cache() -> None:
     """Invalidate library, playlist, and artwork caches without fetching Music.app data."""
     with _LIBRARY_CACHE_LOCK:
-        _cached_library_tracks.cache_clear()
+        _LIBRARY_CACHE.clear()
     clear_playlist_cache()
     clear_artwork_cache()
+    logger.debug("Cleared Apple Music library cache")
 
 
 def refresh_library_cache() -> list[dict[str, Any]]:
-    """Fetch and cache a fresh library snapshot, returning independent records."""
-    clear_artwork_cache()
+    """Fetch and cache a fresh library snapshot, preserving cached data on failure."""
+    logger.info("Refreshing Apple Music library cache from Music.app")
+    started = time.monotonic()
     with _LIBRARY_CACHE_LOCK:
-        _cached_library_tracks.cache_clear()
-        return _copy_tracks(_cached_library_tracks())
+        fresh = tuple(_decode_library_tracks(_call_javascript(_as.FETCH_LIBRARY)))
+        _LIBRARY_CACHE["tracks"] = fresh
+    clear_artwork_cache()
+    logger.info(
+        "Refreshed Apple Music library cache (%d tracks in %.2fs)",
+        len(fresh),
+        time.monotonic() - started,
+    )
+    return _copy_tracks(fresh)
 
 
 def refresh_playlist_cache() -> list[dict[str, Any]]:
-    """Fetch and cache a fresh user playlist list, returning independent records."""
+    """Fetch and cache a fresh user playlist list, preserving cached data on failure."""
+    logger.info("Refreshing Apple Music playlist cache from Music.app")
+    started = time.monotonic()
     with _PLAYLIST_CACHE_LOCK:
-        _PLAYLIST_CACHE.clear()
+        fresh = _filter_user_playlists(
+            _fetch_playlists(include_kinds=True, filter_system=True)
+        )
+        _PLAYLIST_CACHE["playlists"] = fresh
         _PLAYLIST_NAMES_CACHE.clear()
-        return _copy_tracks(_get_cached_playlists())
+        logger.info(
+            "Refreshed Apple Music playlist cache (%d playlists in %.2fs)",
+            len(fresh),
+            time.monotonic() - started,
+        )
+        return _copy_tracks(fresh)
 
 
 def _slugify(value: str) -> str:
@@ -406,13 +458,18 @@ def _build_genres(tracks: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
     return result
 
 
-def _play_ids(playlist_name: str, ids: Sequence[str]) -> int:
+def _play_ids(playlist_name: str, ids: Sequence[str], *, shuffle: bool = False) -> int:
+    if not isinstance(shuffle, bool):
+        raise ValueError("shuffle must be a bool")
     if not ids:
         raise MusicNotFoundError("No matching tracks were found")
     with tempfile.TemporaryDirectory(prefix="mlx-apple-music-") as temp_dir:
         input_path = Path(temp_dir) / "track-ids.txt"
         input_path.write_text("\n".join(str(track_id) for track_id in ids), encoding="utf-8")
-        result = _call_script(_as.PLAY_TRACKS, playlist_name, str(input_path))
+        if shuffle:
+            result = _call_script(_as.PLAY_TRACKS, playlist_name, str(input_path), "true")
+        else:
+            result = _call_script(_as.PLAY_TRACKS, playlist_name, str(input_path))
     added = _to_int(result, -1)
     if added <= 0:
         raise MusicNotFoundError("None of the requested tracks could be played")
@@ -441,6 +498,7 @@ def _fetch_artwork_by_track_ids(track_ids: Sequence[str], max_count: int = 1) ->
 
 # Playback controls and player state.
 def _control(operation: str) -> bool:
+    logger.info("Sending playback control %r to Music.app", operation)
     return _expect_true(_call_script(_as.PLAYER_CONTROL, operation))
 
 
@@ -478,6 +536,7 @@ def set_volume(level: int) -> bool:
     """Set Music.app's output volume (0–100)."""
     if isinstance(level, bool) or not isinstance(level, int) or not 0 <= level <= 100:
         raise ValueError("level must be an integer from 0 to 100")
+    logger.info("Setting Music.app volume to %d", level)
     return _expect_true(_call_script(_as.SET_VOLUME, str(level)))
 
 
@@ -485,6 +544,7 @@ def set_muted(muted: bool) -> bool:
     """Mute or unmute Music.app."""
     if not isinstance(muted, bool):
         raise ValueError("muted must be a bool")
+    logger.info("Setting Music.app mute to %s", muted)
     return _expect_true(_call_script(_as.SET_MUTED, str(muted).lower()))
 
 
@@ -497,6 +557,7 @@ def set_shuffle(mode: str | bool | None = "songs") -> bool:
         if selected_mode not in {"songs", "albums", "groupings"}:
             raise ValueError("mode must be songs, albums, groupings, or off")
         enabled = True
+    logger.info("Setting Music.app shuffle (enabled=%s, mode=%s)", enabled, selected_mode)
     _expect_true(_call_script(_as.SET_SHUFFLE, str(enabled).lower(), selected_mode))
     return enabled
 
@@ -510,6 +571,7 @@ def set_repeat(mode: str | bool | None = "all") -> bool:
         if repeat not in {"all", "one"}:
             raise ValueError("mode must be all, one, or off")
     repeat_value = "off" if repeat is False else str(repeat)
+    logger.info("Setting Music.app repeat to %s", repeat_value)
     _expect_true(_call_script(_as.SET_REPEAT, repeat_value))
     return repeat_value != "off"
 
@@ -519,17 +581,20 @@ def seek(position: float) -> bool:
     if (isinstance(position, bool) or not isinstance(position, (int, float))
             or (isinstance(position, float) and not math.isfinite(position)) or position < 0):
         raise ValueError("position must be a non-negative number of seconds")
+    logger.info("Seeking Music.app playback to %.1fs", position)
     return _expect_true(_call_script(_as.SEEK, str(position)))
 
 
 def get_current_state() -> dict[str, Any]:
     """Return the server-compatible now-playing/player state dictionary."""
+    logger.info("Querying current playback state from Music.app")
     data = _call_json(_as.CURRENT_STATE, context="player state")
     if not isinstance(data, dict) or not isinstance(data.get("player_state"), str):
         raise MusicError("Music.app returned invalid player state")
     player_state = data["player_state"]
     state: dict[str, Any] = {"player_state": player_state}
     if player_state == "stopped":
+        logger.debug("Music.app playback state: stopped")
         return state
     track = data.get("track") if isinstance(data.get("track"), dict) else {}
     album = _to_text(track.get("album"))
@@ -551,11 +616,18 @@ def get_current_state() -> dict[str, Any]:
         "position_timestamp": int(time.time() * 1000),
         "playlist": _to_text(data.get("playlist")),
     })
+    logger.debug(
+        "Music.app playback state: %s (%r by %r)",
+        player_state,
+        state["name"],
+        state["artist"],
+    )
     return state
 
 
 def get_current_artwork() -> bytes:
     """Return the current track's embedded artwork bytes."""
+    logger.info("Fetching current track artwork from Music.app")
     with tempfile.TemporaryDirectory(prefix="mlx-apple-music-") as temp_dir:
         output_path = Path(temp_dir) / "artwork.bin"
         result = _call_script(_as.ARTWORK_CURRENT, str(output_path))
@@ -738,6 +810,12 @@ def search_library(query: str, media_type: str = "all", limit: int = 100) -> dic
 
 # Playlist helpers and playback.
 def _fetch_playlists(*, include_kinds: bool = True, filter_system: bool = False) -> list[dict[str, Any]]:
+    logger.info(
+        "Fetching playlists from Music.app (include_kinds=%s, filter_system=%s)",
+        include_kinds,
+        filter_system,
+    )
+    started = time.monotonic()
     excluded_json = _SYSTEM_PLAYLISTS_JSON if filter_system else ""
     prefix = _TEMP_PLAYLIST_PREFIX if filter_system else ""
     raw = _call_json(
@@ -764,6 +842,11 @@ def _fetch_playlists(*, include_kinds: bool = True, filter_system: bool = False)
             else:
                 record["mediaKind"] = _to_text(item.get("mediaKind")) or "song"
         playlists.append(record)
+    logger.info(
+        "Fetched %d playlists from Music.app in %.2fs",
+        len(playlists),
+        time.monotonic() - started,
+    )
     return playlists
 
 
@@ -779,16 +862,21 @@ _PLAYLIST_NAMES_CACHE: TTLCache[str, tuple[dict[str, Any], ...]] = TTLCache(
 )
 
 
+def _filter_user_playlists(playlists: Iterable[dict[str, Any]]) -> tuple[dict[str, Any], ...]:
+    return tuple(
+        playlist for playlist in playlists
+        if playlist.get("name") not in _SYSTEM_PLAYLISTS
+        and not str(playlist.get("name", "")).startswith(_TEMP_PLAYLIST_PREFIX)
+    )
+
+
 def _get_cached_playlists() -> tuple[dict[str, Any], ...]:
     with _PLAYLIST_CACHE_LOCK:
         cached = _PLAYLIST_CACHE.get("playlists")
         if cached is not None:
             return cached
-        playlists = _fetch_playlists(include_kinds=True, filter_system=True)
-        filtered = tuple(
-            playlist for playlist in playlists
-            if playlist.get("name") not in _SYSTEM_PLAYLISTS
-            and not str(playlist.get("name", "")).startswith(_TEMP_PLAYLIST_PREFIX)
+        filtered = _filter_user_playlists(
+            _fetch_playlists(include_kinds=True, filter_system=True)
         )
         _PLAYLIST_CACHE["playlists"] = filtered
         return filtered
@@ -827,6 +915,7 @@ def get_playlist_tracks(playlist_id: int | str) -> dict[str, Any]:
     if not value.isdigit():
         raise ValueError("playlist_id must be numeric")
     value = str(int(value))
+    logger.info("Fetching tracks for playlist %s from Music.app", value)
     data = _call_json(_as.PLAYLIST_TRACKS, "id", value, context="playlist track data")
     if data is None:
         raise MusicNotFoundError(f"Playlist {value!r} was not found")
@@ -841,6 +930,7 @@ def get_playlist_tracks(playlist_id: int | str) -> dict[str, Any]:
 
 def get_current_playlist_tracks() -> dict[str, Any]:
     """Return the current queue's playlist name and tracks, or an empty result."""
+    logger.info("Fetching current playlist tracks from Music.app")
     data = _call_json(_as.PLAYLIST_TRACKS, "current", "", context="current-playlist data")
     if not isinstance(data, dict):
         raise MusicError("Music.app returned invalid current-playlist data")
@@ -877,6 +967,7 @@ def _resolve_playlist_id(value: str) -> tuple[str | None, bool]:
 def play_playlist(identifier: int | str) -> bool:
     """Play a playlist by numeric Music ID, exact name, or server-compatible slug."""
     value = str(identifier)
+    logger.info("Playing playlist %r in Music.app", value)
     if value.isdigit():
         result = _call_script(_as.PLAY_PLAYLIST, str(int(value)))
         if result != "true":
@@ -893,6 +984,7 @@ def play_playlist(identifier: int | str) -> bool:
         raise MusicNotFoundError(f"Playlist {value!r} was not found")
 
     # Retry once with a fresh playlist list in case a playlist was added or recreated.
+    logger.info("Retrying playlist %r after refreshing playlist names from Music.app", value)
     with _PLAYLIST_CACHE_LOCK:
         _PLAYLIST_CACHE.clear()
         _PLAYLIST_NAMES_CACHE.clear()
@@ -906,18 +998,25 @@ def play_playlist(identifier: int | str) -> bool:
 
 def play_track(track_id: str) -> bool:
     """Play a track by persistent ID in a dedicated one-track playlist."""
+    logger.info("Playing track %r in Music.app", track_id)
     try:
         _play_ids("HA_Play_Track", [str(track_id)])
         return True
     except MusicError:
+        logger.warning(
+            "Playlist playback failed for track %r; falling back to direct Music.app playback",
+            track_id,
+        )
         direct = _call_script(_as.PLAY_TRACK_DIRECT, str(track_id))
         if direct == "true":
             return True
         raise MusicNotFoundError(f"Track {track_id!r} was not found")
 
 
-def play_album(artist: str, album: str) -> bool:
+def play_album(artist: str, album: str, shuffle: bool = False) -> bool:
     """Play an album in disc/track order, including compilation albums."""
+    if not isinstance(shuffle, bool):
+        raise ValueError("shuffle must be a bool")
     tracks = [
         track for track in _fetch_tracks()
         if track.get("album") == album and _matches_album_artist(track, artist)
@@ -925,17 +1024,32 @@ def play_album(artist: str, album: str) -> bool:
     tracks.sort(key=_album_artist_order)
     if not tracks:
         raise MusicNotFoundError(f"Album {album!r} by {artist!r} was not found")
-    _play_ids("HA_Play_Album", [str(track["id"]) for track in tracks])
+    logger.info(
+        "Playing album %r by %r in Music.app (%d tracks, shuffle=%s)",
+        album,
+        artist,
+        len(tracks),
+        shuffle,
+    )
+    _play_ids("HA_Play_Album", [str(track["id"]) for track in tracks], shuffle=shuffle)
     return True
 
 
-def play_artist(artist: str) -> bool:
+def play_artist(artist: str, shuffle: bool = False) -> bool:
     """Play all of an artist's tracks ordered by album, disc, and track."""
+    if not isinstance(shuffle, bool):
+        raise ValueError("shuffle must be a bool")
     tracks = [track for track in _fetch_tracks() if _track_artist(track) == artist]
     tracks.sort(key=_track_order)
     if not tracks:
         raise MusicNotFoundError(f"Artist {artist!r} has no library tracks")
-    _play_ids("HA_Play_Artist", [str(track["id"]) for track in tracks])
+    logger.info(
+        "Playing artist %r in Music.app (%d tracks, shuffle=%s)",
+        artist,
+        len(tracks),
+        shuffle,
+    )
+    _play_ids("HA_Play_Artist", [str(track["id"]) for track in tracks], shuffle=shuffle)
     return True
 
 
@@ -949,6 +1063,7 @@ def play_genre(genre: str) -> bool:
     tracks.sort(key=_track_order)
     if not tracks:
         raise MusicNotFoundError(f"Genre {genre!r} has no library tracks")
+    logger.info("Playing genre %r in Music.app (%d tracks)", genre, len(tracks))
     _play_ids("HA_Play_Genre", [str(track["id"]) for track in tracks])
     return True
 
@@ -966,6 +1081,7 @@ def play_search(track_ids: Sequence[str]) -> bool:
     ))
     if not tracks:
         raise MusicNotFoundError("No requested track IDs were found")
+    logger.info("Playing %d search tracks in Music.app", len(tracks))
     _play_ids("HA_Play_Search_" + str(int(time.time() * 1000)), [str(track["id"]) for track in tracks])
     return True
 
@@ -998,6 +1114,7 @@ def play_search_expand(items: Sequence[str | Sequence[str]]) -> bool:
                 expanded.append(track)
     if not expanded:
         raise MusicNotFoundError("No tracks matched the requested search items")
+    logger.info("Playing %d expanded search tracks in Music.app", len(expanded))
     _play_ids("HA_Play_Search", [str(track["id"]) for track in expanded])
     return True
 
@@ -1033,6 +1150,7 @@ def _airplay_record(raw: Any, include_index: bool = True) -> dict[str, Any]:
 
 def list_airplay_devices() -> list[dict[str, Any]]:
     """List AirPlay outputs and their current selection/volume state."""
+    logger.info("Listing AirPlay devices from Music.app")
     raw = _call_json(_as.AIRPLAY_LIST, context="AirPlay device data")
     if not isinstance(raw, list):
         raise MusicError("Music.app returned invalid AirPlay device data")
@@ -1051,6 +1169,7 @@ def set_airplay_device_selected(identifier: str, selected: bool) -> dict[str, An
     """Select or deselect an AirPlay output and return its updated metadata."""
     if not isinstance(selected, bool):
         raise ValueError("selected must be a bool")
+    logger.info("Setting AirPlay device %r selected=%s in Music.app", identifier, selected)
     return _update_airplay(identifier, "select", "true" if selected else "false")
 
 
@@ -1065,6 +1184,7 @@ def set_airplay_device_volume(identifier: str, level: int) -> dict[str, Any]:
     """Set an AirPlay output's volume (0–100) and return its updated metadata."""
     if isinstance(level, bool) or not isinstance(level, int) or not 0 <= level <= 100:
         raise ValueError("level must be an integer from 0 to 100")
+    logger.info("Setting AirPlay device %r volume to %d in Music.app", identifier, level)
     return _update_airplay(identifier, "volume", str(level))
 
 
@@ -1092,6 +1212,7 @@ def get_album_artwork(artist: str, album: str) -> bytes:
         raise ValueError("artist and album are required")
 
     def load() -> bytes:
+        logger.info("Fetching album artwork for %r by %r from Music.app", album, artist)
         matches = [
             track for track in _fetch_tracks()
             if str(track.get("album") or "") == album and _matches_album_artist(track, artist)
@@ -1112,6 +1233,7 @@ def get_artist_artwork(artist: str) -> bytes:
         raise ValueError("artist is required")
 
     def load() -> bytes:
+        logger.info("Fetching artist artwork for %r from Music.app", artist)
         first_per_album: list[str] = []
         extra_tracks: list[str] = []
         seen_albums: set[str] = set()
@@ -1153,6 +1275,7 @@ def get_playlist_artwork(playlist_name: str) -> bytes:
         raise ValueError("playlist_name is required")
 
     def load() -> bytes:
+        logger.info("Fetching playlist artwork for %r from Music.app", playlist_name)
         data = _call_json(_as.PLAYLIST_TRACKS, "name", playlist_name, context="playlist artwork metadata")
         if data is None:
             raise MusicNotFoundError(f"Playlist {playlist_name!r} was not found")

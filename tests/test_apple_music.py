@@ -685,3 +685,92 @@ def test_osascript_runner_propagates_timeout_and_stderr():
     with patch.object(apple_music.subprocess, "run", return_value=failure):
         with pytest.raises(apple_music.MusicError, match="Automation denied"):
             apple_music._run_osascript('on run argv\nreturn "ok"\nend run')
+
+
+def test_play_album_and_artist_forward_shuffle_flag(tracks):
+    recorded: list[tuple[str, ...]] = []
+
+    def fake_script(*args):
+        recorded.append(args)
+        return "2"
+
+    with patch.object(apple_music, "_fetch_tracks", return_value=tracks), \
+            patch.object(apple_music, "_call_script", side_effect=fake_script):
+        assert apple_music.play_album("Various Artists", "Mix", shuffle=True) is True
+        assert apple_music.play_artist("Artist A", shuffle=True) is True
+        assert apple_music.play_artist("Artist A", shuffle=False) is True
+
+    assert recorded[0][0] == apple_music._as.PLAY_TRACKS
+    assert recorded[0][1] == "HA_Play_Album"
+    assert recorded[0][3] == "true"
+    assert recorded[1][0] == apple_music._as.PLAY_TRACKS
+    assert recorded[1][1] == "HA_Play_Artist"
+    assert recorded[1][3] == "true"
+    assert len(recorded[2]) == 3  # shuffle=False omits 3rd argv element
+
+    with pytest.raises(ValueError, match="shuffle must be a bool"):
+        apple_music.play_album("Various Artists", "Mix", shuffle="yes")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="shuffle must be a bool"):
+        apple_music.play_artist("Artist A", shuffle=1)  # type: ignore[arg-type]
+
+
+def test_refresh_library_cache_preserves_existing_snapshot_on_failure():
+    with patch.object(
+        apple_music, "_call_javascript",
+        side_effect=[_library_output("Cached Good"), apple_music.MusicError("Music busy")],
+    ):
+        assert apple_music.list_tracks()["tracks"][0]["name"] == "Cached Good"
+        with pytest.raises(apple_music.MusicError, match="Music busy"):
+            apple_music.refresh_library_cache()
+        assert apple_music.list_tracks()["tracks"][0]["name"] == "Cached Good"
+
+
+def test_refresh_playlist_cache_preserves_existing_snapshot_on_failure():
+    warm = json.dumps([{"id": "42", "name": "Keep Me", "mediaKinds": ["song"]}])
+    with patch.object(
+        apple_music, "_call_javascript",
+        side_effect=[warm, apple_music.MusicError("Music busy")],
+    ):
+        assert apple_music.list_playlists()[0]["name"] == "Keep Me"
+        with pytest.raises(apple_music.MusicError, match="Music busy"):
+            apple_music.refresh_playlist_cache()
+        assert apple_music.list_playlists()[0]["name"] == "Keep Me"
+
+
+def test_music_access_logging_covers_fetches_controls_and_errors(caplog):
+    with caplog.at_level("INFO", logger=apple_music.logger.name):
+        with patch.object(apple_music, "_call_javascript", return_value=_library_output()):
+            apple_music.list_tracks()
+            # Second call is a cache hit and should not log another Music.app fetch.
+            apple_music.list_tracks()
+
+        with patch.object(apple_music, "_call_script", return_value="true"):
+            apple_music.pause()
+
+        updated_airplay = json.dumps({
+            "name": "Living Room",
+            "kind": "AirPlay",
+            "active": True,
+            "selected": True,
+            "sound_volume": 60,
+            "supports_video": False,
+            "supports_audio": True,
+            "network_address": "AA:BB:CC",
+        })
+        with patch.object(apple_music, "_call_javascript", return_value=updated_airplay):
+            apple_music.set_airplay_device_volume("Living Room", 60)
+
+        failure = CompletedProcess(args=[], returncode=1, stdout="", stderr="Music denied")
+        with patch.object(apple_music.subprocess, "run", return_value=failure):
+            with pytest.raises(apple_music.MusicError):
+                apple_music._run_osascript('return "ok"')
+
+    info_messages = [r.getMessage() for r in caplog.records if r.levelname == "INFO"]
+    warn_messages = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert sum("Fetching Apple Music library from Music.app" in m for m in info_messages) == 1
+    assert any("Fetched 1 Apple Music tracks from Music.app" in m for m in info_messages)
+    assert any("Sending playback control 'pause' to Music.app" in m for m in info_messages)
+    assert any("Setting AirPlay device 'Living Room' volume to 60" in m for m in info_messages)
+    assert any("Music denied" in m for m in warn_messages)
+
+

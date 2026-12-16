@@ -20,7 +20,7 @@ from mlx_vlm.apc import APCManager, DiskBlockStore
 from aiocache import cached
 from mlx_vlm.models import cache as vlm_cache
 
-from . import utils, config, mcp_client
+from . import utils, config, mcp_client, apple_music
 from .utils import inference_worker
 
 static_caches = {}
@@ -64,7 +64,6 @@ class VLMCacheLRU:
 
 dynamic_cache = VLMCacheLRU()
 state_cache = {}
-itunes_cache = {}
 
 logging.getLogger("httpx").setLevel(logging.WARNING)
 
@@ -553,12 +552,24 @@ async def cache_refresh_loop():
             logging.error(f"HA cache refresh failed: {e}", exc_info=True)
 
 
-async def itunes_cache_refresh():
+async def refresh_apple_music_caches():
+    """Proactively refresh Apple Music library and playlist caches."""
+    try:
+        await asyncio.to_thread(apple_music.refresh_library_cache)
+    except Exception as e:
+        logging.error(f"Apple Music library cache refresh failed: {e}", exc_info=True)
+
+    try:
+        await asyncio.to_thread(apple_music.refresh_playlist_cache)
+    except Exception as e:
+        logging.error(f"Apple Music playlist cache refresh failed: {e}", exc_info=True)
+
+
+async def apple_music_cache_refresh_loop():
+    """Background task that proactively refreshes Apple Music library and playlist caches."""
     while True:
-        logging.info("Refreshing iTunes album/artist cache")
-        await create_iTunes_cache()
-        logging.info("iTunes cache refreshed")
-        await asyncio.sleep(60 * 30)
+        await refresh_apple_music_caches()
+        await asyncio.sleep(config.APPLE_MUSIC_REFRESH_INTERVAL)
 
 
 async def refresh_cache_background():
@@ -617,14 +628,18 @@ async def create_ha_cache(*_args, **_kwargs):
     for entity in live_context:
         matched_entity_id = match_entity_id(entity.names, entity_ids, entity.device)
         if matched_entity_id is not None:
-            # Using YAML-style structure for maximum Qwen compatibility
-            entry = [
-                f"- names: {', '.join(entity.names)}",
+            # Split primary name/area from aliases so the model passes a single value to HA intent tools
+            entry = [f"- name: {entity.names[0]}"]
+            if len(entity.names) > 1:
+                entry.append(f"  aliases: {', '.join(entity.names[1:])}")
+            entry.extend([
                 f"  domain: {entity.domain}",
                 f"  entity_id: {matched_entity_id}",
-            ]
+            ])
             if entity.areas:
-                entry.append(f"  areas: {', '.join(entity.areas)}")
+                entry.append(f"  area: {entity.areas[0]}")
+                if len(entity.areas) > 1:
+                    entry.append(f"  area_aliases: {', '.join(entity.areas[1:])}")
             lines.append("\n".join(entry))
 
     entities = "\n".join(lines)
@@ -697,35 +712,6 @@ async def _build_cache(model_info:dict, system_prompt:str, tools:list|None, user
 
     return cache
 
-
-async def _get_library_items(path):
-    from .local_tools import ITUNES_URL
-    offset = 0
-    limit = 2000
-    all_items = []
-    async with httpx.AsyncClient() as client:
-        while True:
-            response = await client.get(f"{ITUNES_URL}/library/{path}", params={"offset": offset, 'limit': limit, })
-            response.raise_for_status()
-            data = response.json()
-            all_items.append(data)
-            if (offset + limit) >= data['total']:
-                break
-
-            offset += limit
-
-    return all_items
-
-
-async def create_iTunes_cache():
-    # Walk through available albums
-    all_albums = await _get_library_items('albums')
-    all_albums = all_albums[0]['albums']
-    itunes_cache['albums'] = {a['name']: a for a in all_albums}
-
-    all_artists = await _get_library_items('artists')
-    all_artists = all_artists[0]['artists']
-    itunes_cache['artists'] = {a['name']: a for a in all_artists}
 
 async def create_openwebui_cache(model_info, system_prompt, tools, cache_signature=None):
     logging.info(f"Creating OpenWebUI cache")
