@@ -1127,11 +1127,11 @@ async def play_track(track_id: str) -> str:
 @local_tool
 async def play_playlist(playlist_id: str, shuffle: bool = False) -> str:
     """
-    Plays a playlist by ID. Use list_playlists first to resolve a name to an ID. Support optional shuffling.
+    Plays a playlist by its persistent ID. Use list_playlists first to resolve a name to an ID. Supports optional shuffling.
 
     PARAMETERS
     ----------
-    playlist_id (str): The unique ID of the playlist.
+    playlist_id (str): The persistent ID of the playlist.
     shuffle (bool): Whether to shuffle the playlist.
 
     RETURNS

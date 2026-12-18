@@ -47,17 +47,7 @@ class VLMCacheLRU:
         cache, prefix = self._manager(model).lookup_exact_cache(tokens)
         if cache is None or prefix == 0:
             return None, tokens
-        cache_offsets = [
-            int(entry.offset)
-            for entry in cache
-            if hasattr(entry, "offset")
-        ]
-        cached_tokens = min(cache_offsets, default=prefix)
-        consumed = max(prefix, cached_tokens)
-        if consumed > len(tokens):
-            logging.warning("More tokens consumed than available! Falling back to default prefix")
-            return cache, tokens[prefix:]
-        return cache, tokens[consumed:]
+        return cache, tokens[prefix:]
 
     def insert_cache(self, model, tokens, cache):
         self._manager(model).store_exact_cache(tokens, cache)

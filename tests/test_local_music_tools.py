@@ -52,7 +52,7 @@ def test_pause_music_and_list_playlists():
     mock_pause.assert_called_once_with()
     assert res == {"status": "paused"}
 
-    playlists = [{"id": "10", "name": "Road Trip", "mediaKind": "song"}]
+    playlists = [{"id": "7E6DC024309D80FD", "name": "Road Trip", "mediaKind": "song"}]
     with patch.object(apple_music, "list_playlists", return_value=playlists) as mock_pl:
         listed = json.loads(asyncio.run(local_tools.list_playlists()))
     mock_pl.assert_called_once_with()
@@ -121,9 +121,9 @@ def test_playback_tools_forward_arguments_and_shuffle():
     ), patch.object(
         apple_music, "play_playlist", side_effect=lambda pid: events.append(("playlist", pid)) or True
     ):
-        res = json.loads(asyncio.run(local_tools.play_playlist("42", shuffle=True)))
-    assert events == [("shuffle", "songs"), ("playlist", "42")]
-    assert res == {"status": "playing", "playlist_id": "42", "shuffle": True}
+        res = json.loads(asyncio.run(local_tools.play_playlist("7E6DC024309D80FD", shuffle=True)))
+    assert events == [("shuffle", "songs"), ("playlist", "7E6DC024309D80FD")]
+    assert res == {"status": "playing", "playlist_id": "7E6DC024309D80FD", "shuffle": True}
 
     with patch.object(apple_music, "play_album", return_value=True) as mock_album:
         res = json.loads(asyncio.run(local_tools.play_album("Pink Floyd", "Animals", shuffle=True)))

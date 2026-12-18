@@ -80,6 +80,7 @@ _PLAYLIST_TRACK_ARRAYS = (
     "ids", "names", "artists", "albumArtists", "albums", "mediaKinds",
 )
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
+_PERSISTENT_ID_RE = re.compile(r"^[0-9A-Fa-f]{16}$")
 logger = logging.getLogger(__name__)
 
 
@@ -909,17 +910,16 @@ def _decode_playlist_tracks(track_data: Any) -> list[dict[str, Any]]:
     return tracks
 
 
-def get_playlist_tracks(playlist_id: int | str) -> dict[str, Any]:
-    """Return one playlist's track metadata; playlist IDs must be numeric."""
-    value = str(playlist_id)
-    if not value.isdigit():
-        raise ValueError("playlist_id must be numeric")
-    value = str(int(value))
+def get_playlist_tracks(playlist_id: str) -> dict[str, Any]:
+    """Return one playlist's track metadata by persistent ID."""
+    value = str(playlist_id).strip().upper()
+    if not _PERSISTENT_ID_RE.fullmatch(value):
+        raise ValueError("playlist_id must be a 16-character hexadecimal persistent ID")
     logger.info("Fetching tracks for playlist %s from Music.app", value)
     data = _call_json(_as.PLAYLIST_TRACKS, "id", value, context="playlist track data")
     if data is None:
         raise MusicNotFoundError(f"Playlist {value!r} was not found")
-    if not isinstance(data, dict) or _to_text(data.get("id")) != value:
+    if not isinstance(data, dict) or _to_text(data.get("id")).upper() != value:
         raise MusicError("Music.app returned invalid playlist track data")
     return {
         "id": value,
@@ -964,12 +964,12 @@ def _resolve_playlist_id(value: str) -> tuple[str | None, bool]:
         return _match_playlist_id(fresh_names, value), False
 
 
-def play_playlist(identifier: int | str) -> bool:
-    """Play a playlist by numeric Music ID, exact name, or server-compatible slug."""
-    value = str(identifier)
+def play_playlist(identifier: str) -> bool:
+    """Play a playlist by persistent ID, exact name, or server-compatible slug."""
+    value = str(identifier).strip()
     logger.info("Playing playlist %r in Music.app", value)
-    if value.isdigit():
-        result = _call_script(_as.PLAY_PLAYLIST, str(int(value)))
+    if _PERSISTENT_ID_RE.fullmatch(value):
+        result = _call_script(_as.PLAY_PLAYLIST, value.upper())
         if result != "true":
             raise MusicNotFoundError(f"Playlist {value!r} was not found")
         return True

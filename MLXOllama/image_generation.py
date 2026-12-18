@@ -21,11 +21,9 @@ class ImageModelUnavailableError(Exception):
 def _get_flux():
     global _flux
     if _flux is None:
-        import mlx.core as mx
         from mflux.models.common.config import ModelConfig
         from mflux.models.flux.variants.txt2img.flux import Flux1
 
-        mx.metal.set_cache_limit(512 * 1024 * 1024)
         _flux = Flux1(quantize=6, model_config=ModelConfig.schnell())
     return _flux
 
@@ -44,6 +42,7 @@ def _generate_flux_image(
         seed = random.randrange(0, 2**32)
 
     with _generation_lock:
+        previous_cache_limit = mx.set_cache_limit(512 * 1024 * 1024)
         try:
             image = _get_flux().generate_image(
                 prompt=prompt,
@@ -53,11 +52,13 @@ def _generate_flux_image(
                 height=height,
             )
             output = io.BytesIO()
-            image.save(output, format="PNG")
+            pil_image = getattr(image, "image", image)
+            pil_image.save(output, format="PNG")
             return output.getvalue()
         finally:
             gc.collect()
-            mx.metal.clear_cache()
+            mx.clear_cache()
+            mx.set_cache_limit(previous_cache_limit)
 
 
 async def generate_image(

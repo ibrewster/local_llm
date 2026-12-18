@@ -96,7 +96,7 @@ PLAYLISTS = r'''function run(argv) {
   var app = Application("Music");
   var pls = app.playlists;
   if (!pls.length) return "[]";
-  var ids = pls.id();
+  var ids = pls.persistentID();
   var names = pls.name();
   var result = [];
   for (var i = 0; i < ids.length; i++) {
@@ -135,9 +135,11 @@ PLAYLIST_TRACKS = r'''function run(argv) {
   };
   if (mode === "id") {
     try {
-      pl = app.playlists.byId(Number(target));
+      var idMatches = app.playlists.whose({persistentID: target});
+      if (!idMatches.length) return "null";
+      pl = idMatches[0];
       plName = String(pl.name() || "");
-      plId = String(pl.id());
+      plId = String(pl.persistentID());
     } catch (e) {
       return "null";
     }
@@ -145,13 +147,13 @@ PLAYLIST_TRACKS = r'''function run(argv) {
     var matches = app.playlists.whose({name: target});
     if (!matches.length) return "null";
     pl = matches[0];
-    plId = String(pl.id());
+    plId = String(pl.persistentID());
     plName = String(pl.name() || "");
   } else {
     try {
       pl = app.currentPlaylist;
       plName = String(pl.name() || "");
-      plId = String(pl.id());
+      plId = String(pl.persistentID());
     } catch (e) {
       return JSON.stringify({id: "", playlist: "", tracks: emptyTracks});
     }
@@ -293,10 +295,10 @@ PLAY_TRACK_DIRECT = r'''on run argv
 end run'''
 
 PLAY_PLAYLIST = r'''on run argv
-  set wantedId to item 1 of argv as integer
+  set wantedId to item 1 of argv
   tell application "Music"
     try
-      play (playlist id wantedId)
+      play (first playlist whose persistent ID is wantedId)
       return "true"
     on error
       return "false"

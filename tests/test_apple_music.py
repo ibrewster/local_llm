@@ -246,8 +246,8 @@ def test_playback_queries_remain_live():
 def test_playlist_cache_is_lazy_mutation_safe_and_expires(monkeypatch):
     now = [200.0]
     monkeypatch.setattr(apple_music, "_library_cache_now", lambda: now[0])
-    first = json.dumps([{"id": "42", "name": "Chill", "mediaKinds": ["song"]}])
-    second = json.dumps([{"id": "42", "name": "Chill Updated", "mediaKinds": ["song"]}])
+    first = json.dumps([{"id": "0123456789ABCDEF", "name": "Chill", "mediaKinds": ["song"]}])
+    second = json.dumps([{"id": "0123456789ABCDEF", "name": "Chill Updated", "mediaKinds": ["song"]}])
     with patch.object(apple_music, "_call_javascript", side_effect=[first, second]) as js_call:
         result = apple_music.list_playlists()
         result[0]["name"] = "Mutated"
@@ -260,8 +260,8 @@ def test_playlist_cache_is_lazy_mutation_safe_and_expires(monkeypatch):
 
 
 def test_playlist_cache_can_be_cleared_and_refreshed():
-    first = json.dumps([{"id": "42", "name": "First", "mediaKinds": ["song"]}])
-    second = json.dumps([{"id": "42", "name": "Second", "mediaKinds": ["song"]}])
+    first = json.dumps([{"id": "0123456789ABCDEF", "name": "First", "mediaKinds": ["song"]}])
+    second = json.dumps([{"id": "0123456789ABCDEF", "name": "Second", "mediaKinds": ["song"]}])
     with patch.object(apple_music, "_call_javascript", side_effect=[first, second]) as js_call:
         assert apple_music.list_playlists()[0]["name"] == "First"
         refreshed = apple_music.refresh_playlist_cache()
@@ -271,10 +271,10 @@ def test_playlist_cache_can_be_cleared_and_refreshed():
 
 
 def test_play_playlist_reuses_warm_cache_and_retries_on_miss_or_stale_id():
-    warm_list = json.dumps([{"id": "42", "name": "Chill", "mediaKinds": ["song"]}])
+    warm_list = json.dumps([{"id": "0000000000000042", "name": "Chill", "mediaKinds": ["song"]}])
     fresh_names = json.dumps([
-        {"id": "99", "name": "Chill"},
-        {"id": "100", "name": "Brand New"},
+        {"id": "0000000000000099", "name": "Chill"},
+        {"id": "ABCDEF0123456789", "name": "Brand New"},
     ])
     with patch.object(
         apple_music, "_call_javascript",
@@ -285,20 +285,20 @@ def test_play_playlist_reuses_warm_cache_and_retries_on_miss_or_stale_id():
     ) as as_call:
         # Warm the user playlist cache via list_playlists().
         apple_music.list_playlists()
-        # Cached hit -> 0 extra JS calls, 1 play call with cached ID 42.
+        # Cached hit -> 0 extra JS calls, 1 play call with cached persistent ID.
         assert apple_music.play_playlist("Chill") is True
         assert js_call.call_count == 1
-        assert as_call.call_args.args == (apple_music._as.PLAY_PLAYLIST, "42")
+        assert as_call.call_args.args == (apple_music._as.PLAY_PLAYLIST, "0000000000000042")
 
-        # Stale ID (42 fails) -> clears cache, fetches lightweight names, retries with ID 99.
+        # Stale ID (recreated playlist) -> clears cache, fetches lightweight names, retries.
         assert apple_music.play_playlist("Chill") is True
         assert js_call.call_count == 2
-        assert as_call.call_args.args == (apple_music._as.PLAY_PLAYLIST, "99")
+        assert as_call.call_args.args == (apple_music._as.PLAY_PLAYLIST, "0000000000000099")
 
         # Newly populated lightweight cache handles "Brand New" with 0 extra JS calls.
         assert apple_music.play_playlist("brand-new") is True
         assert js_call.call_count == 2
-        assert as_call.call_args.args == (apple_music._as.PLAY_PLAYLIST, "100")
+        assert as_call.call_args.args == (apple_music._as.PLAY_PLAYLIST, "ABCDEF0123456789")
 
 
 def test_play_playlist_cold_miss_does_not_double_fetch():
@@ -436,35 +436,39 @@ def test_list_playlists_filters_system_and_computes_media_kind_in_python():
     assert js_call.call_args.args[3] == "HA_Play_"
 
 
-def test_play_playlist_numeric_id_skips_playlist_enumeration():
+def test_play_playlist_persistent_id_skips_playlist_enumeration():
     with patch.object(apple_music, "_fetch_playlists") as fetch_pls, \
             patch.object(apple_music, "_call_script", return_value="true") as call:
-        assert apple_music.play_playlist("0042") is True
+        assert apple_music.play_playlist("7e6dc024309d80fd") is True
+        assert apple_music.play_playlist("0000000000000005") is True
     fetch_pls.assert_not_called()
-    assert call.call_args.args == (apple_music._as.PLAY_PLAYLIST, "42")
+    assert call.call_args_list[0].args == (apple_music._as.PLAY_PLAYLIST, "7E6DC024309D80FD")
+    assert call.call_args_list[1].args == (apple_music._as.PLAY_PLAYLIST, "0000000000000005")
 
 
 def test_playlist_lookup_by_name_is_python_side_and_skips_media_kinds():
-    playlists = [{"id": "42", "name": "Música — L'été"}]
+    playlists = [{"id": "7E6DC024309D80FD", "name": "Música — L'été"}]
     with patch.object(apple_music, "_fetch_playlists", return_value=playlists) as fetch_pls, \
             patch.object(apple_music, "_call_script", return_value="true") as call:
         assert apple_music.play_playlist("Música — L'été") is True
     fetch_pls.assert_called_once_with(include_kinds=False, filter_system=False)
-    assert call.call_args.args == (apple_music._as.PLAY_PLAYLIST, "42")
+    assert call.call_args.args == (apple_music._as.PLAY_PLAYLIST, "7E6DC024309D80FD")
 
 
 def test_playlist_not_found_is_distinct_from_automation_errors():
     with patch.object(apple_music, "_call_javascript", return_value="null"):
         with pytest.raises(apple_music.MusicNotFoundError):
-            apple_music.get_playlist_tracks("00123")
+            apple_music.get_playlist_tracks("7E6DC024309D80FD")
+    with pytest.raises(ValueError, match="persistent ID"):
+        apple_music.get_playlist_tracks("00123")
     with patch.object(apple_music, "_call_script", side_effect=apple_music.MusicError("permission denied")):
         with pytest.raises(apple_music.MusicError, match="permission denied"):
-            apple_music.play_playlist(123)
+            apple_music.play_playlist("7E6DC024309D80FD")
 
 
 def test_playlist_track_columns_are_decoded_in_python():
     output = json.dumps({
-        "id": "42",
+        "id": "7E6DC024309D80FD",
         "playlist": "Café & Friends",
         "tracks": {
             "ids": ["p1"],
@@ -476,10 +480,10 @@ def test_playlist_track_columns_are_decoded_in_python():
         },
     })
     with patch.object(apple_music, "_call_javascript", return_value=output) as call:
-        result = apple_music.get_playlist_tracks("0042")
-    assert call.call_args.args == (apple_music._as.PLAYLIST_TRACKS, "id", "42")
+        result = apple_music.get_playlist_tracks("7e6dc024309d80fd")
+    assert call.call_args.args == (apple_music._as.PLAYLIST_TRACKS, "id", "7E6DC024309D80FD")
     assert result == {
-        "id": "42", "playlist": "Café & Friends",
+        "id": "7E6DC024309D80FD", "playlist": "Café & Friends",
         "tracks": [{"id": "p1", "name": "Song — One", "artist": "Artist",
                     "albumArtist": "Artist", "album": "Album", "mediaKind": "song"}],
     }
