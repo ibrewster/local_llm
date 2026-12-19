@@ -52,18 +52,34 @@ async def set_airplay_device_volume(device_id: str):
 
 @app.route("/speak", methods=["POST"])
 async def speak_direct():
-    """Send text directly to TTS, bypassing the LLM."""
+    """Send text and/or a sound directly to TTS, bypassing the LLM."""
     data = await quart.request.get_json() or {}
     text = data.get("text")
+    has_text = isinstance(text, str) and bool(text.strip())
 
-    if not text or not isinstance(text, str) or not text.strip():
-        return quart.jsonify({"error": "text is required"}), 400
+    sound_provided = "sound" in data
+    sound = data["sound"] if sound_provided else "default"
+    if isinstance(sound, str):
+        sound = sound.strip()
+        if not sound or sound.lower() == "none":
+            sound = None
+    elif sound is not None:
+        return quart.jsonify({"error": "sound must be a string or null"}), 400
 
-    speed = data.get("speed") or 0.9
-    speed=float(speed)
-    voice = data.get("voice") or "am_liam"
+    if not has_text and not (sound_provided and sound):
+        return quart.jsonify({"error": "text or sound is required"}), 400
 
-    tts_queue.put((text.strip(), speed, voice))
+    msg: dict = {}
+    if sound:
+        msg["sound"] = sound
+    if has_text:
+        speed = float(data.get("speed") or 0.8)
+        voice = data.get("voice") or "am_liam"
+        msg["text"] = text.strip()
+        msg["speed"] = speed
+        msg["voice"] = voice
+
+    tts_queue.put(msg)
     tts_queue.put("__FLUSH__")
 
     return quart.jsonify({"status": "speaking"}), 202
@@ -94,7 +110,8 @@ async def generate_response():
     system = payload.get("system", "")
     speed = payload.get("speed", 1.1)
     voice = payload.get("voice", "af_sarah")
-    speak_queue.put((system, prompt, speed, voice))
+    sound = payload["sound"] if "sound" in payload else "default"
+    speak_queue.put((system, prompt, speed, voice, sound))
     return "Accepted", 202
 
 @app.route('/generate/cache_news', methods=['POST'])

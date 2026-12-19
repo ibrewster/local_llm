@@ -24,29 +24,7 @@ class TestHermesReceiver(unittest.TestCase):
             self.assertEqual(hr.BLOCK_BYTES, hr.CHANNELS * hr.FRAMES_PER_PACKET * 4)
             self.assertEqual(hr.RING_SIZE, 4096)
             self.assertEqual(hr.MASK, 4095)
-        finally:
-            if original_numpy is not None:
-                sys.modules['numpy'] = original_numpy
-            else:
-                sys.modules.pop('numpy', None)
-
-    def test_make_start_chime(self):
-        original_numpy = sys.modules.get('numpy')
-        sys.modules['numpy'] = None
-        try:
-            import hermes_receiver as hr
-            chime = hr.make_start_chime()
-            self.assertIsInstance(chime, bytes)
-            self.assertEqual(len(chime) % hr.BLOCK_BYTES, 0)
-            
-            # Check float samples
-            num_floats = len(chime) // 4
-            samples = struct.unpack(f'{num_floats}f', chime)
-            self.assertGreater(len(samples), 0)
-            # Ensure amplitude is bounded within [-1.0, 1.0]
-            max_amp = max(abs(s) for s in samples)
-            self.assertLessEqual(max_amp, 1.0)
-            self.assertGreater(max_amp, 0.1)
+            self.assertFalse(hasattr(hr, 'make_start_chime'))
         finally:
             if original_numpy is not None:
                 sys.modules['numpy'] = original_numpy

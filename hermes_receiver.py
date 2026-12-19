@@ -7,10 +7,8 @@ callback thread, and streams the buffered PCM samples to the local speaker. It a
 optionally ducks AirPlay volume while playback is active, so the local speaker output
 remains audible without being overpowered by the AirPlay stream.
 """
-import array
 import http.client
 import json
-import math
 import multiprocessing as mp
 import multiprocessing.shared_memory as shm
 import signal
@@ -60,57 +58,11 @@ _HTTP_ERRORS = (urllib.error.URLError, http.client.HTTPException, TimeoutError, 
 
 # Queue Parameters
 START_THRESHOLD = 3 # minimum packets to start playback
-UTTERANCE_GAP_SECONDS = 1.0  # silence required before the next utterance gets a chime
 
 # Pre-allocate a ring buffer of shared memory blocks
 RING_SIZE = 4096  # number of slots
 MASK = RING_SIZE - 1
 BLOCK_BYTES = CHANNELS * FRAMES_PER_PACKET * 4  # 4 bytes per float32 sample
-
-
-def make_start_chime() -> bytes:
-    """Create a prominent but pleasant chime that cuts through background music."""
-    # Slightly lengthened the notes to give the ducker more time to engage
-    notes = ((440.0, 0.4), (660.0, 0.9))
-    samples_list = array.array('f')
-
-    for frequency, duration in notes:
-        samples_count = max(1, int(RATE * duration))
-        attack_samples = min(int(RATE * 0.05), samples_count // 2)
-        two_pi_f = 2.0 * math.pi * frequency
-
-        for i in range(samples_count):
-            t = i / RATE
-            # Added a 3rd harmonic (3x frequency) at 10% volume.
-            # This acts like an acoustic "highlighter" to help it pierce through a dense music mix.
-            note = (
-                math.sin(two_pi_f * t) +
-                0.20 * math.sin(2.0 * two_pi_f * t) +
-                0.10 * math.sin(3.0 * two_pi_f * t)
-            )
-
-            # Slower exponential decay (-2.0 instead of -4.0).
-            # This keeps the volume higher for longer before fading out.
-            envelope = math.exp(-2.0 * t)
-
-            if attack_samples > 0 and i < attack_samples:
-                envelope *= (i / attack_samples)
-
-            # Boosted overall volume from 0.25 to 0.70.
-            # The math stays safely below clipping (1.0 + 0.2 + 0.1 = 1.3 max * 0.7 = 0.91)
-            samples_list.append(note * envelope * 0.70)
-
-    # Extended the final silence to 600ms.
-    # Combined with the chime, this ensures your 1-second ducker has fully
-    # engaged the music volume reduction before the TTS actually starts talking.
-    silence_count = int(RATE * 0.6)
-    samples_list.extend([0.0] * silence_count)
-
-    rem = len(samples_list) % FRAMES_PER_PACKET
-    if rem != 0:
-        samples_list.extend([0.0] * (FRAMES_PER_PACKET - rem))
-
-    return samples_list.tobytes()
 
 
 class BidirectionalEvent:
@@ -587,61 +539,34 @@ if __name__ == '__main__':
     buf = ring_shm.buf
     ring_slices = [buf[i * BLOCK_BYTES : (i + 1) * BLOCK_BYTES] for i in range(RING_SIZE)]
     SILENCE = b'\x00' * BLOCK_BYTES
-    START_CHIME = make_start_chime()
-    chime_len = len(START_CHIME)
 
     # Fast local bindings for closure
     mask = MASK
     start_thresh = START_THRESHOLD
-    gap_seconds = UTTERANCE_GAP_SECONDS
     duck_set = duck_audio.set
     duck_clear = duck_audio.clear
-    monotonic = time.monotonic
-    block_bytes = BLOCK_BYTES
 
     played_packets = 0
-    # The end of the array is the "not playing" sentinel. While a chime is
-    # active, this is the offset of the next samples to send to the device.
-    chime_position = chime_len
-    quiet_since: float | None = None
 
     def callback(outdata, frames, callback_time, status):
         """sounddevice callback: fill each audio block from the shared ring buffer.
 
         The callback runs on the audio thread and is expected to be very fast. It
         checks how many packets are waiting in the ring, starts playback once the
-        buffer has enough data to avoid startup stutter, plays a chime once at the
-        beginning of each utterance, and emits silence when the stream has dropped out.
+        buffer has enough data to avoid startup stutter, and emits silence when the
+        stream has dropped out.
         """
-        global playing, played_packets, chime_position, quiet_since
+        global playing, played_packets
 
         # Number of packets buffered since the producer pointer outran the consumer.
         available = write_idx.value - read_idx.value
-
-        if chime_position < chime_len:
-            # Output one callback-sized slice at a time. Network audio remains
-            # buffered while the chime plays, so speech starts afterward.
-            # Safe to assign directly without zero-fill or min() boundary clamping because
-            # make_start_chime() guarantees chime_len is an exact multiple of frames (FRAMES_PER_PACKET).
-            chime_end = chime_position + block_bytes
-            outdata[:] = START_CHIME[chime_position:chime_end]
-            chime_position = chime_end
-            return
 
         if not playing:
             played_packets = 0
             if available >= start_thresh:
                 playing = True
                 duck_set()
-                now = monotonic()
-                if quiet_since is None or (now - quiet_since) >= gap_seconds:
-                    # A sufficiently long quiet period marks a new utterance.
-                    chime_position = block_bytes
-                    outdata[:] = START_CHIME[:block_bytes]
-                    return
             else:
-                if quiet_since is None:
-                    quiet_since = monotonic()
                 outdata[:] = SILENCE
                 return
 
@@ -655,7 +580,6 @@ if __name__ == '__main__':
             # AirPlay volume to avoid a very audible sudden transition.
             outdata[:] = SILENCE
             playing = False
-            quiet_since = monotonic()
             duck_clear()
             print(f"Played {played_packets} packets")
 

@@ -338,7 +338,7 @@ POEM_STYLE = {style_pick}
 
     return message, sampler
 
-def gen_goodnight(prompt):
+def gen_goodnight(prompt, sound="default"):
     from . import tts_queue
     from .worker import submit_inference_job
 
@@ -352,6 +352,7 @@ def gen_goodnight(prompt):
     body_sentences = []
     sentence_index = 0
     first_sentence = -1
+    sound_sent = False
      
     while True:
         result = token_queue.get()
@@ -368,7 +369,12 @@ def gen_goodnight(prompt):
             if sentence_index == 0:
                 first_sentence = time.time() - t0
             if sentence_index < 2:
-                tts_queue.put((head.strip(), 0.8, 'af_bella'))
+                if head.strip():
+                    tts_msg = {"text": head.strip(), "speed": 0.8, "voice": "af_bella"}
+                    if not sound_sent and sound:
+                        tts_msg["sound"] = sound
+                        sound_sent = True
+                    tts_queue.put(tts_msg)
             else:
                 body_sentences.append(head)
             sentence_index += 1
@@ -382,7 +388,11 @@ def gen_goodnight(prompt):
         body_sentences.append(remainder)
         body_text = "\n".join(body_sentences)
         body_text = re.sub(r'(?<!\n)\n(?!\n)', ' ', body_text)
-        tts_queue.put((body_text, 0.8, 'af_bella'))
+        tts_msg = {"text": body_text, "speed": 0.8, "voice": "af_bella"}
+        if not sound_sent and sound:
+            tts_msg["sound"] = sound
+            sound_sent = True
+        tts_queue.put(tts_msg)
 
     tts_queue.put("__FLUSH__")
 

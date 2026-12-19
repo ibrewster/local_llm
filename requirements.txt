@@ -33,3 +33,4 @@ pyyaml
 litellm
 litellm[proxy]
 wyoming
+scipy

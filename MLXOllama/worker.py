@@ -37,15 +37,18 @@ def speak_thread(speak_queue):
                 continue
 
             if isinstance(msg, tuple):
-                if len(msg) == 4:
+                if len(msg) == 5:
+                    system, prompt, speed, voice, sound = msg
+                elif len(msg) == 4:
                     system, prompt, speed, voice = msg
+                    sound = "default"
                 else:
                     system, prompt = msg
-                    speed, voice = 1.1, "af_sarah"
+                    speed, voice, sound = 1.1, "af_sarah", "default"
             else:
                 system: str|None = None
                 prompt: str = msg
-                speed, voice = 1.1, "af_sarah"
+                speed, voice, sound = 1.1, "af_sarah", "default"
 
             if prompt == "QUIT":
                 break
@@ -55,7 +58,7 @@ def speak_thread(speak_queue):
 
             ############ Bedtime Message ###################
             if prompt.startswith("It is bedtime"):
-                gen_goodnight(prompt)
+                gen_goodnight(prompt, sound=sound)
                 continue
             ################################################
 
@@ -94,6 +97,7 @@ def speak_thread(speak_queue):
                 )
 
                 sentence_count = 0
+                sound_sent = False
                 while True:
                     result = token_queue.get()
                     token_text, token, is_done, err = result
@@ -126,14 +130,22 @@ def speak_thread(speak_queue):
                                 logging.info(f"Time to first sentence: {time.time()-t1}")
                             sentence_count += 1
                             logging.debug(complete)
-                            tts_queue.put((complete, speed, voice))
+                            tts_msg = {"text": complete, "speed": speed, "voice": voice}
+                            if not sound_sent and sound:
+                                tts_msg["sound"] = sound
+                                sound_sent = True
+                            tts_queue.put(tts_msg)
 
                     if is_done: # failsafe, but we shouldn't get here.
                         break
 
                 # Flush remaining text
                 if buffer.strip():
-                    tts_queue.put((buffer.strip(), speed, voice))
+                    tts_msg = {"text": buffer.strip(), "speed": speed, "voice": voice}
+                    if not sound_sent and sound:
+                        tts_msg["sound"] = sound
+                        sound_sent = True
+                    tts_queue.put(tts_msg)
             finally:
                 tts_queue.put("__FLUSH__")
                 logging.info(f"Completed inference in {time.time() - t1}")
@@ -866,12 +878,20 @@ async def try_server_tools(tool_calls: list) -> tuple[list[dict], list[dict]]:
                     f"Please try a different approach or correct your arguments and try again."
                 )
         else:
-            # MCP tool — if the name isn't in the known tools list, it's likely a
-            # dynamic HA-MCP tool, so prepend the HA-MCP prefix for routing.
-            mcp_name = tool_name
-            if tool_name not in mcp_client.MCP_CLIENT.available_tools and not tool_name.startswith("HA-MCP_"):
+            mcp_name = None
+            if tool_name in mcp_client.MCP_CLIENT.available_tools:
+                mcp_name = tool_name
+            elif (
+                isinstance(tool_name, str)
+                and not tool_name.startswith("HA-MCP_")
+                and f"HA-MCP_{tool_name}" in mcp_client.MCP_CLIENT.available_tools
+            ):
                 mcp_name = f"HA-MCP_{tool_name}"
-                logging.info(f"  Tool '{tool_name}' not in available_tools — trying as '{mcp_name}'")
+                logging.info(f"  Tool '{tool_name}' not in available_tools — routing as '{mcp_name}'")
+            else:
+                logging.info(f"  Tool '{tool_name}' is not a server tool — forwarding to client")
+                to_forward.append(tc)
+                continue
 
             try:
                 result = await mcp_client.MCP_CLIENT.call_tool(mcp_name, tool_args)

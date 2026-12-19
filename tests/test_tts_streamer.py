@@ -180,6 +180,111 @@ def test_saved_wav_matches_pushed_audio(tmp_path):
     assert np.allclose(pcm / 32767, packetizer.audio, atol=1 / 32767)
 
 
+def test_make_start_chime_properties():
+    chime = tts_streamer.make_start_chime()
+    assert isinstance(chime, np.ndarray)
+    assert chime.dtype == np.float32
+    assert chime.ndim == 1
+    assert len(chime) == int(SAMPLE_RATE * (0.4 + 0.9 + 0.6))
+    max_amp = float(np.max(np.abs(chime)))
+    assert 0.1 < max_amp <= 1.0
+    # Final 600ms should be silent
+    tail = chime[-int(SAMPLE_RATE * 0.6):]
+    assert np.all(tail == 0.0)
+
+
+def test_bundled_doorbell_sound_loads():
+    streamer, _ = make_streamer(FakeModel([]))
+    doorbell = streamer.get_sound("doorbell")
+    assert doorbell is not None
+    assert doorbell.dtype == np.float32
+    assert doorbell.ndim == 1
+    assert len(doorbell) > SAMPLE_RATE  # > 1 second
+    assert float(np.max(np.abs(doorbell))) == pytest.approx(tts_streamer.SOUND_TARGET_PEAK, abs=1e-3)
+
+
+def test_load_sound_file_resamples_downmixes_and_peak_normalizes(tmp_path):
+    import soundfile as sf
+
+    sr = 48000
+    t = np.arange(sr // 2, dtype=np.float32) / sr  # 0.5s
+    left = 0.2 * np.sin(2 * np.pi * 440.0 * t)
+    right = 0.2 * np.sin(2 * np.pi * 440.0 * t)
+    stereo = np.stack([left, right], axis=1)
+    wav_path = tmp_path / "stereo48k.wav"
+    sf.write(str(wav_path), stereo, sr)
+
+    loaded = tts_streamer.load_sound_file(wav_path)
+    assert loaded.dtype == np.float32
+    assert loaded.ndim == 1
+    assert len(loaded) == pytest.approx(SAMPLE_RATE // 2, abs=4)
+    assert float(np.max(np.abs(loaded))) == pytest.approx(tts_streamer.SOUND_TARGET_PEAK, abs=1e-2)
+
+
+def test_resolve_sound_path_rejects_traversal(tmp_path):
+    (tmp_path / "ok.wav").write_bytes(b"")
+    assert tts_streamer.resolve_sound_path("ok", tmp_path) == (tmp_path / "ok.wav").resolve()
+    assert tts_streamer.resolve_sound_path("../ok", tmp_path) is None
+    assert tts_streamer.resolve_sound_path("/etc/passwd", tmp_path) is None
+    assert tts_streamer.resolve_sound_path("sub/ok", tmp_path) is None
+    assert tts_streamer.resolve_sound_path("", tmp_path) is None
+
+
+def test_process_message_sound_and_text_dict():
+    model = FakeModel([sine(300)])
+    streamer, packetizer = make_streamer(model)
+
+    payload = {"sound": "default", "text": "Someone is at the door.", "speed": 0.9, "voice": "am_liam"}
+    sent = streamer.process_message(payload)
+
+    assert sent is True
+    assert streamer._msgs_streamed == 1
+    # Sound was pushed before TTS chunk
+    assert len(packetizer.chunks) == 2
+    assert len(packetizer.chunks[0]) == len(tts_streamer.make_start_chime())
+    assert len(packetizer.chunks[1]) == len(sine(300))
+    assert len(model.calls) == 1
+    assert model.calls[0][0] == "Someone is at the door."
+    assert model.calls[0][1]["speed"] == pytest.approx(0.9)
+    assert model.calls[0][1]["voice"] == "am_liam"
+
+
+def test_process_message_sound_only_skips_tts():
+    model = FakeModel([sine()])
+    streamer, packetizer = make_streamer(model)
+
+    assert streamer.process_message({"sound": "doorbell"}) is True
+    assert streamer.process_message({"sound": "doorbell", "text": "   ", "speed": 1.0, "voice": "af_sarah"}) is True
+    assert len(model.calls) == 0
+    assert len(packetizer.chunks) == 2
+
+
+def test_process_message_string_none_sound_missing_sound_and_flush():
+    model = FakeModel([sine()])
+    streamer, packetizer = make_streamer(model)
+
+    # Plain string still works
+    assert streamer.process_message("Plain string") is True
+    assert len(packetizer.chunks) == 1
+    assert model.calls[-1][0] == "Plain string"
+
+    # Explicit "none" / None sound pushes only TTS
+    packetizer.reset()
+    assert streamer.process_message({"sound": "none", "text": "Quiet start"}) is True
+    assert len(packetizer.chunks) == 1
+
+    # Missing sound logs warning but still speaks text
+    packetizer.reset()
+    assert streamer.process_message({"sound": "does_not_exist", "text": "Still speaks"}) is True
+    assert len(packetizer.chunks) == 1
+    assert model.calls[-1][0] == "Still speaks"
+
+    # Flush resets counter and flushes packetizer
+    assert streamer.process_message("__FLUSH__") is False
+    assert packetizer.flushed == 1
+    assert streamer._msgs_streamed == 0
+
+
 # --------------------------------------------------------------------------- real model
 
 REAL_TEXT = "The quick brown fox jumps over the lazy dog."
