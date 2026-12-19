@@ -557,6 +557,40 @@ class TestEdgeCases(unittest.TestCase):
 
         self.assertEqual(tool_calls[0]["type"], "function")
 
+    def test_gemma4_delimiter_string_with_embedded_quotes_and_newlines(self):
+        """Gemma 4 <|\"|> strings containing literal double quotes and newlines must not truncate."""
+        expected_prompt = (
+            "A 1280x720 high-contrast cinematic winter landscape photograph.\n\n"
+            "Visual Hierarchy:\n"
+            'At the top, clean sans-serif font: "Golden Heart Calvary Chapel"\n'
+            'In the center, large bold elegant serif font: "Welcome to worship"\n'
+            'Below the center text, clean smaller sans-serif font: '
+            '"we are glad you are here. Mingle and greet someone"\n\n'
+            "The text is rendered in a high-contrast, bright gold."
+        )
+        text = f'<|tool_call>call:generate_image{{prompt:<|"|>{expected_prompt}<|"|>}}<tool_call|>'
+        tool_calls, _ = parse_tool_calls(text)
+
+        self.assertIsNotNone(tool_calls)
+        self.assertEqual(len(tool_calls), 1)
+        self.assertEqual(tool_calls[0]["function"]["name"], "generate_image")
+        self.assertEqual(tool_calls[0]["function"]["arguments"], {"prompt": expected_prompt})
+
+    def test_gemma4_delimiter_string_with_embedded_comma_colon_and_extra_arg(self):
+        """Prose like ', style: cinematic' inside a <|\"|> string must not be corrupted by bare-key quoting."""
+        expected_prompt = 'Winter scene, style: cinematic, title: "Welcome to Worship", mood: warm'
+        text = (
+            f'<|tool_call>call:generate_image{{prompt:<|"|>{expected_prompt}<|"|>,'
+            f'size:<|"|>1920x1080<|"|>}}<tool_call|>'
+        )
+        tool_calls, _ = parse_tool_calls(text)
+
+        self.assertIsNotNone(tool_calls)
+        self.assertEqual(
+            tool_calls[0]["function"]["arguments"],
+            {"prompt": expected_prompt, "size": "1920x1080"},
+        )
+
 
 if __name__ == '__main__':
     unittest.main()

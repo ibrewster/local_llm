@@ -226,17 +226,38 @@ def _extract_balanced(s: str, open_ch: str, close_ch: str):
     return None, None
 
 
-def _quote_bare_keys(s: str) -> str:
-    """Quote unquoted identifier keys before colons, without consuming structural chars.
+_GEMMA_DELIM_RE = re.compile(r'<\|"\|>(.*?)<\|"\|>', re.DOTALL)
+_STRING_OR_BARE_KEY_RE = re.compile(
+    r'"(?:\\.|[^"\\])*"'
+    r'|([{,]\s*)([a-zA-Z_][a-zA-Z0-9_]*)(\s*:)'
+)
 
-    Uses a lookbehind for ``{`` so that array elements like ``},{key:`` keep
-    their opening brace intact.  Commas are captured and re-emitted.
+
+def _convert_gemma_delimiters(s: str) -> str:
+    """Convert Gemma 4 ``<|"|>...<|"|>`` raw string literals into JSON-escaped strings.
+
+    Gemma 4 uses ``<|"|>`` specifically so string values can contain unescaped
+    double quotes and literal newlines.  Converting each delimited block via
+    ``json.dumps`` preserves internal quotes, newlines, and backslashes so
+    ``json.loads`` parses them losslessly.
     """
-    # Keys after { — lookbehind so we don't consume the {
-    s = re.sub(r'(?<={)\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*:', r'"\1":', s)
-    # Keys after , — capture and re-emit the comma + whitespace
-    s = re.sub(r'(\s*,\s*)\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*:', r'\1"\2":', s)
-    return s
+    s = _GEMMA_DELIM_RE.sub(lambda m: json.dumps(m.group(1)), s)
+    # Fallback for any dangling unmatched delimiter in truncated output
+    return s.replace('<|"|>', '"')
+
+
+def _quote_bare_keys(s: str) -> str:
+    """Quote unquoted identifier keys before colons without touching JSON strings.
+
+    Skips double-quoted strings so prose like ``", style: cinematic"`` inside a
+    prompt value is never corrupted into invalid JSON.
+    """
+    def _replace(m: re.Match) -> str:
+        if m.group(2) is None:
+            return m.group(0)
+        return f'{m.group(1)}"{m.group(2)}"{m.group(3)}'
+
+    return _STRING_OR_BARE_KEY_RE.sub(_replace, s)
 
 
 def _balance_braces(s: str) -> str:
@@ -387,8 +408,8 @@ def _parse_brace_args(args_str: str, func_name: str) -> Optional[Dict]:
 
     Returns a dict of arguments or None if parsing fails.
     """
-    # Replace <|">> string delimiters
-    args_str = args_str.replace('<|"|>', '"')
+    # Convert Gemma 4 <|">> raw string literals to properly JSON-escaped strings
+    args_str = _convert_gemma_delimiters(args_str)
 
     # Try standard JSON first (first-wins for duplicate keys)
     try:

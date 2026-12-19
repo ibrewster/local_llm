@@ -14,15 +14,24 @@ from PIL import Image
 
 from . import config, upscaler, utils, worker
 
-_flux = None
+_image_model: Any = None
+_image_model_key: tuple[str, int] | None = None
 _generation_lock = threading.Lock()
 logger = logging.getLogger(__name__)
 
 MIN_DIMENSION = 256
 MAX_DIMENSION = 2048
 NATIVE_MAX_PIXELS = 1_100_000  # ~1.05 MP (covers 1024x1024, 1280x720, 1344x768)
-TARGET_GEN_PIXELS = 1_000_000  # FLUX.1 Schnell's ~1 MP sweet spot
+TARGET_GEN_PIXELS = 1_000_000  # ~1 MP native generation sweet spot
 UPSCALE_FACTOR = upscaler.UPSCALE_FACTOR
+
+_QWEN21_ALIASES = {"qwen-image-2.1-turbo", "qwen-2.1-turbo", "qwen-image-21-turbo", "qwen"}
+_FLUX_SCHNELL_ALIASES = {"flux-schnell", "flux1-schnell", "schnell"}
+
+# Thresholds above which an incoming prompt is assumed to already be detailed
+# (e.g., crafted by Open WebUI's LLM) and passed through without double-rewriting.
+_DETAILED_PROMPT_MIN_CHARS = 180
+_DETAILED_PROMPT_MIN_WORDS = 25
 
 
 @dataclass(frozen=True)
@@ -146,24 +155,86 @@ class ImageModelUnavailableError(Exception):
     """Raised when the configured prompt-formatting model is unavailable."""
 
 
-def _get_flux():
-    global _flux
-    if _flux is None:
+def _canonical_image_model_name(model_name: str | None = None) -> str:
+    raw = (model_name or config.IMAGE_MODEL).strip().lower()
+    if raw in _QWEN21_ALIASES:
+        return "qwen-image-2.1-turbo"
+    if raw in _FLUX_SCHNELL_ALIASES:
+        return "flux-schnell"
+    raise ValueError(f"Unsupported IMAGE_MODEL: {raw!r}")
+
+
+def _should_rewrite_prompt(prompt: str) -> bool:
+    """Return True only for short, unquoted prompts that benefit from expansion.
+
+    Detailed prompts (such as those already authored by Open WebUI's LLM) or
+    prompts containing quoted literal text for slides/typography are passed
+    through verbatim to avoid double-rewriting or losing exact text.
+    """
+    stripped = prompt.strip()
+    if any(q in stripped for q in ('"', "“", "”")):
+        return False
+    if len(stripped) >= _DETAILED_PROMPT_MIN_CHARS:
+        return False
+    if len(stripped.split()) >= _DETAILED_PROMPT_MIN_WORDS:
+        return False
+    return True
+
+
+def _get_image_model(model_name: str | None = None) -> tuple[Any, str, dict[str, Any]]:
+    global _image_model, _image_model_key
+    canonical = _canonical_image_model_name(model_name)
+    quantize = config.IMAGE_QUANTIZE
+    key = (canonical, quantize)
+
+    if _image_model is None or _image_model_key != key:
+        if _image_model is not None:
+            import mlx.core as mx
+
+            _image_model = None
+            _image_model_key = None
+            gc.collect()
+            mx.clear_cache()
+
         from mflux.models.common.config import ModelConfig
-        from mflux.models.flux.variants.txt2img.flux import Flux1
 
-        _flux = Flux1(quantize=6, model_config=ModelConfig.schnell())
-    return _flux
+        logger.info("Loading image model '%s' (quantize=%s)", canonical, quantize)
+        if canonical == "qwen-image-2.1-turbo":
+            from mflux.models.qwen21.variants.txt2img.qwen_image_21 import QwenImage21
+
+            _image_model = QwenImage21(
+                quantize=quantize,
+                model_config=ModelConfig.qwen_image_21_turbo(),
+            )
+        else:
+            from mflux.models.flux.variants.txt2img.flux import Flux1
+
+            _image_model = Flux1(
+                quantize=quantize,
+                model_config=ModelConfig.schnell(),
+            )
+        if hasattr(_image_model, "parameters"):
+            import mlx.core as mx
+
+            mx.eval(_image_model.parameters())
+        _image_model_key = key
+
+    gen_kwargs: dict[str, Any] = (
+        {"num_inference_steps": 8, "guidance": 1.0}
+        if canonical == "qwen-image-2.1-turbo"
+        else {"num_inference_steps": 4}
+    )
+    return _image_model, canonical, gen_kwargs
 
 
-def _generate_flux_image(
+def _generate_image_sync(
     prompt: str,
     *,
     seed: int | None = None,
     width: int = 1024,
     height: int = 1024,
 ) -> bytes:
-    """Generate an image using FLUX.1 Schnell, with optional 2x AI upscaling."""
+    """Generate an image with the configured mflux model and optional 2x AI upscaling."""
     import mlx.core as mx
 
     if seed is None:
@@ -174,25 +245,27 @@ def _generate_flux_image(
     with _generation_lock:
         previous_cache_limit = mx.set_cache_limit(512 * 1024 * 1024)
         try:
+            model, model_label, gen_kwargs = _get_image_model()
             t0 = time.monotonic()
             logger.info(
-                "Generating %dx%d image (FLUX %dx%d, upscale=%s)",
+                "Generating %dx%d image via %s (%dx%d, upscale=%s)",
                 plan.target_width,
                 plan.target_height,
+                model_label,
                 plan.gen_width,
                 plan.gen_height,
                 plan.use_upscaler,
             )
-            image = _get_flux().generate_image(
+            image = model.generate_image(
                 prompt=prompt,
                 seed=seed,
-                num_inference_steps=4,
                 width=plan.gen_width,
                 height=plan.gen_height,
+                **gen_kwargs,
             )
             pil_image = getattr(image, "image", image)
             del image
-            t_flux = time.monotonic()
+            t_gen = time.monotonic()
 
             if plan.use_upscaler:
                 gc.collect()
@@ -200,9 +273,16 @@ def _generate_flux_image(
                 pil_image = upscaler.upscale_image(pil_image)
                 t_up = time.monotonic()
                 logger.info(
-                    "Image generated in %.2fs (FLUX) + %.2fs (2x Real-ESRGAN)",
-                    t_flux - t0,
-                    t_up - t_flux,
+                    "Image generated in %.2fs (%s) + %.2fs (2x Real-ESRGAN)",
+                    t_gen - t0,
+                    model_label,
+                    t_up - t_gen,
+                )
+            else:
+                logger.info(
+                    "Image generated in %.2fs (%s)",
+                    t_gen - t0,
+                    model_label,
                 )
 
             if (pil_image.width, pil_image.height) != (plan.target_width, plan.target_height):
@@ -227,46 +307,56 @@ async def generate_image(
     width: int = 1024,
     height: int = 1024,
 ) -> bytes:
-    """Format a user prompt with the configured LLM and generate a FLUX image."""
-    model_info = utils.loaded_models.get(config.MAIN_MODEL)
-    if model_info is None:
-        raise ImageModelUnavailableError(
-            f"model '{config.MAIN_MODEL}' not found"
-        )
+    """Optionally expand short prompts with the configured LLM, then generate an image."""
+    final_prompt = prompt.strip()
 
-    messages = [
-        {
-            "role": "system",
-            "content": (
-                "Rewrite the user's image request as one optimized FLUX.1 image-generation prompt. "
-                "Preserve the requested subject, intent, and important details. Describe a clear "
-                "composition, visual style, lighting, colors, and relevant materials or atmosphere. "
-                "Be concrete and visually specific without adding unrelated elements. Return only "
-                "the finished prompt, with no explanation, labels, or quotation marks."
-            ),
-        },
-        {"role": "user", "content": prompt.strip()},
-    ]
+    if _should_rewrite_prompt(final_prompt):
+        model_info = utils.loaded_models.get(config.MAIN_MODEL)
+        if model_info is None:
+            raise ImageModelUnavailableError(
+                f"model '{config.MAIN_MODEL}' not found"
+            )
 
-    final_chunk: dict[str, Any] | None = None
-    async for chunk_json in worker.generate_stream(
-        False,
-        cast(dict[str, Any], model_info),
-        messages,
-        {"temp": 0.4, "max_tokens": 300},
-    ):
-        final_chunk = cast(dict[str, Any], json.loads(chunk_json))
-    if final_chunk is None:
-        raise RuntimeError("model returned no response")
+        messages = [
+            {
+                "role": "system",
+                "content": (
+                    "Rewrite the user's image request as one clear, detailed image-generation prompt. "
+                    "Preserve the requested subject, theme, intent, layout, and every requested detail. "
+                    "If the user asks for text, titles, or wording in the image, preserve the exact "
+                    "wording verbatim inside double quotation marks and describe its typography and "
+                    "placement. Describe composition, visual style, lighting, colors, and atmosphere "
+                    "concretely without adding unrelated elements. Return only the finished prompt, "
+                    "with no preamble or labels."
+                ),
+            },
+            {"role": "user", "content": final_prompt},
+        ]
 
-    formatted_prompt = (final_chunk.get("message") or {}).get("content")
-    if not isinstance(formatted_prompt, str) or not formatted_prompt.strip():
-        raise RuntimeError("model returned an empty image prompt")
+        final_chunk: dict[str, Any] | None = None
+        async for chunk_json in worker.generate_stream(
+            False,
+            cast(dict[str, Any], model_info),
+            messages,
+            {"temp": 0.4, "max_tokens": 300},
+        ):
+            final_chunk = cast(dict[str, Any], json.loads(chunk_json))
+        if final_chunk is None:
+            raise RuntimeError("model returned no response")
 
-    return await asyncio.to_thread(
-        _generate_flux_image,
-        formatted_prompt.strip(),
+        formatted_prompt = (final_chunk.get("message") or {}).get("content")
+        if not isinstance(formatted_prompt, str) or not formatted_prompt.strip():
+            raise RuntimeError("model returned an empty image prompt")
+        final_prompt = formatted_prompt.strip()
+        logger.info("Expanded image prompt: %s", final_prompt)
+    else:
+        logger.info("Using image prompt verbatim: %s", final_prompt)
+
+    future = utils.inference_worker.submit(
+        _generate_image_sync,
+        final_prompt,
         seed=seed,
         width=width,
         height=height,
     )
+    return await asyncio.wrap_future(future)
