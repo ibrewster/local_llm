@@ -127,8 +127,8 @@ async def image_generations() -> Any:
     if size_match is None:
         return _error("'size' must be specified as WIDTHxHEIGHT")
     width, height = (int(value) for value in size_match.groups())
-    if any(dimension < 256 or dimension > 2048 or dimension % 16 for dimension in (width, height)):
-        return _error("Image dimensions must be between 256 and 2048 and divisible by 16")
+    if any(dimension < 256 or dimension > 2048 for dimension in (width, height)):
+        return _error("Image dimensions must be between 256 and 2048")
 
     try:
         image_bytes = await image_generation.generate_image(
