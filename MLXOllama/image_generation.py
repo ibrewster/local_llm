@@ -14,8 +14,6 @@ from PIL import Image
 
 from . import config, upscaler, utils, worker
 
-_image_model: Any = None
-_image_model_key: tuple[str, int] | None = None
 _generation_lock = threading.Lock()
 logger = logging.getLogger(__name__)
 
@@ -181,50 +179,39 @@ def _should_rewrite_prompt(prompt: str) -> bool:
     return True
 
 
-def _get_image_model(model_name: str | None = None) -> tuple[Any, str, dict[str, Any]]:
-    global _image_model, _image_model_key
+def _load_image_model(model_name: str | None = None) -> tuple[Any, str, dict[str, Any]]:
+    """Load the configured mflux image model on demand (not cached across requests)."""
     canonical = _canonical_image_model_name(model_name)
     quantize = config.IMAGE_QUANTIZE
-    key = (canonical, quantize)
 
-    if _image_model is None or _image_model_key != key:
-        if _image_model is not None:
-            import mlx.core as mx
+    from mflux.models.common.config import ModelConfig
 
-            _image_model = None
-            _image_model_key = None
-            gc.collect()
-            mx.clear_cache()
+    logger.info("Loading image model '%s' (quantize=%s)", canonical, quantize)
+    if canonical == "qwen-image-2.1-turbo":
+        from mflux.models.qwen21.variants.txt2img.qwen_image_21 import QwenImage21
 
-        from mflux.models.common.config import ModelConfig
+        model = QwenImage21(
+            quantize=quantize,
+            model_config=ModelConfig.qwen_image_21_turbo(),
+        )
+    else:
+        from mflux.models.flux.variants.txt2img.flux import Flux1
 
-        logger.info("Loading image model '%s' (quantize=%s)", canonical, quantize)
-        if canonical == "qwen-image-2.1-turbo":
-            from mflux.models.qwen21.variants.txt2img.qwen_image_21 import QwenImage21
+        model = Flux1(
+            quantize=quantize,
+            model_config=ModelConfig.schnell(),
+        )
+    if hasattr(model, "parameters"):
+        import mlx.core as mx
 
-            _image_model = QwenImage21(
-                quantize=quantize,
-                model_config=ModelConfig.qwen_image_21_turbo(),
-            )
-        else:
-            from mflux.models.flux.variants.txt2img.flux import Flux1
-
-            _image_model = Flux1(
-                quantize=quantize,
-                model_config=ModelConfig.schnell(),
-            )
-        if hasattr(_image_model, "parameters"):
-            import mlx.core as mx
-
-            mx.eval(_image_model.parameters())
-        _image_model_key = key
+        mx.eval(model.parameters())
 
     gen_kwargs: dict[str, Any] = (
         {"num_inference_steps": 8, "guidance": 1.0}
         if canonical == "qwen-image-2.1-turbo"
         else {"num_inference_steps": 4}
     )
-    return _image_model, canonical, gen_kwargs
+    return model, canonical, gen_kwargs
 
 
 def _generate_image_sync(
@@ -234,7 +221,12 @@ def _generate_image_sync(
     width: int = 1024,
     height: int = 1024,
 ) -> bytes:
-    """Generate an image with the configured mflux model and optional 2x AI upscaling."""
+    """Generate an image with the configured mflux model and optional 2x AI upscaling.
+
+    Unloads the image model immediately after generation (before upscaling) and
+    releases the upscaler in ``finally`` so steady-state memory stays free for
+    the LLM.
+    """
     import mlx.core as mx
 
     if seed is None:
@@ -244,17 +236,20 @@ def _generate_image_sync(
 
     with _generation_lock:
         previous_cache_limit = mx.set_cache_limit(512 * 1024 * 1024)
+        model: Any = None
         try:
-            model, model_label, gen_kwargs = _get_image_model()
             t0 = time.monotonic()
+            model, model_label, gen_kwargs = _load_image_model()
+            t_load = time.monotonic()
             logger.info(
-                "Generating %dx%d image via %s (%dx%d, upscale=%s)",
+                "Generating %dx%d image via %s (%dx%d, upscale=%s, loaded in %.2fs)",
                 plan.target_width,
                 plan.target_height,
                 model_label,
                 plan.gen_width,
                 plan.gen_height,
                 plan.use_upscaler,
+                t_load - t0,
             )
             image = model.generate_image(
                 prompt=prompt,
@@ -265,23 +260,26 @@ def _generate_image_sync(
             )
             pil_image = getattr(image, "image", image)
             del image
+            # Release the multi-GB image model immediately — before upscaling —
+            # so peak memory stays lower and steady-state RAM returns to baseline.
+            model = None
+            gc.collect()
+            mx.clear_cache()
             t_gen = time.monotonic()
 
             if plan.use_upscaler:
-                gc.collect()
-                mx.clear_cache()
                 pil_image = upscaler.upscale_image(pil_image)
                 t_up = time.monotonic()
                 logger.info(
                     "Image generated in %.2fs (%s) + %.2fs (2x Real-ESRGAN)",
-                    t_gen - t0,
+                    t_gen - t_load,
                     model_label,
                     t_up - t_gen,
                 )
             else:
                 logger.info(
                     "Image generated in %.2fs (%s)",
-                    t_gen - t0,
+                    t_gen - t_load,
                     model_label,
                 )
 
@@ -295,6 +293,8 @@ def _generate_image_sync(
             pil_image.save(output, format="PNG")
             return output.getvalue()
         finally:
+            model = None
+            upscaler.unload_upscaler()
             gc.collect()
             mx.clear_cache()
             mx.set_cache_limit(previous_cache_limit)
