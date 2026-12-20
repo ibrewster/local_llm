@@ -1,6 +1,7 @@
 import asyncio
 from dataclasses import dataclass
 import gc
+import importlib
 import io
 import json
 import logging
@@ -8,6 +9,8 @@ import math
 import random
 import threading
 import time
+
+from dataclasses import field
 from typing import Any, cast
 
 from PIL import Image
@@ -153,15 +156,6 @@ class ImageModelUnavailableError(Exception):
     """Raised when the configured prompt-formatting model is unavailable."""
 
 
-def _canonical_image_model_name(model_name: str | None = None) -> str:
-    raw = (model_name or config.IMAGE_MODEL).strip().lower()
-    if raw in _QWEN21_ALIASES:
-        return "qwen-image-2.1-turbo"
-    if raw in _FLUX_SCHNELL_ALIASES:
-        return "flux-schnell"
-    raise ValueError(f"Unsupported IMAGE_MODEL: {raw!r}")
-
-
 def _should_rewrite_prompt(prompt: str) -> bool:
     """Return True only for short, unquoted prompts that benefit from expansion.
 
@@ -179,39 +173,72 @@ def _should_rewrite_prompt(prompt: str) -> bool:
     return True
 
 
-def _load_image_model(model_name: str | None = None) -> tuple[Any, str, dict[str, Any]]:
+@dataclass(frozen=True)
+class ImageModelSpec:
+    module: str
+    cls_name: str
+    gen_kwargs: dict[str, Any] = field(default_factory=dict)
+
+# Map model names (or prefixes) to their mflux class and default inference params
+IMAGE_MODEL_REGISTRY: dict[str, ImageModelSpec] = {
+    "qwen-image-2.1-turbo": ImageModelSpec(
+        "mflux.models.qwen21.variants.txt2img.qwen_image_21",
+        "QwenImage21",
+        {"num_inference_steps": 8, "guidance": 1.0},
+    ),
+    "qwen-image-2": ImageModelSpec(
+        "mflux.models.qwen21.variants.txt2img.qwen_image_21",
+        "QwenImage21",
+        {"num_inference_steps": 25, "guidance": 1.0},
+    ),
+    "schnell": ImageModelSpec(
+        "mflux.models.flux.variants.txt2img.flux",
+        "Flux1",
+        {"num_inference_steps": 4},
+    ),
+    "z-image-turbo": ImageModelSpec(
+        "mflux.models.z_image",
+        "ZImageTurbo",
+        {"num_inference_steps": 9},
+    ),
+}
+
+def _load_image_model() -> tuple[Any, str, dict[str, Any]]:
     """Load the configured mflux image model on demand (not cached across requests)."""
-    canonical = _canonical_image_model_name(model_name)
-    quantize = config.IMAGE_QUANTIZE
+    path=config.IMAGE_MODEL
+    name=path.rsplit('/', 1)[-1]
+    if name==path:
+        path=None
+
+    spec = next(
+        (
+            IMAGE_MODEL_REGISTRY[k]
+            for k in sorted(IMAGE_MODEL_REGISTRY, key=len, reverse=True)
+            if name.startswith(k)
+        ),
+        None,
+    )
+    if spec is None:
+        raise ValueError(f"Unsupported image model '{name}'. Registered: {list(IMAGE_MODEL_REGISTRY)}")
 
     from mflux.models.common.config import ModelConfig
 
-    logger.info("Loading image model '%s' (quantize=%s)", canonical, quantize)
-    if canonical == "qwen-image-2.1-turbo":
-        from mflux.models.qwen21.variants.txt2img.qwen_image_21 import QwenImage21
+    quantize = None if path else config.IMAGE_QUANTIZE
+    logger.info("Loading image model '%s' (path=%s, quantize=%s)", name, path, quantize)
 
-        model = QwenImage21(
-            quantize=quantize,
-            model_config=ModelConfig.qwen_image_21_turbo(),
-        )
-    else:
-        from mflux.models.flux.variants.txt2img.flux import Flux1
+    model_cls = getattr(importlib.import_module(spec.module), spec.cls_name)
+    model = model_cls(
+        quantize=quantize,
+        model_path=path,
+        model_config=ModelConfig.from_name(name),
+    )
 
-        model = Flux1(
-            quantize=quantize,
-            model_config=ModelConfig.schnell(),
-        )
     if hasattr(model, "parameters"):
         import mlx.core as mx
 
         mx.eval(model.parameters())
 
-    gen_kwargs: dict[str, Any] = (
-        {"num_inference_steps": 8, "guidance": 1.0}
-        if canonical == "qwen-image-2.1-turbo"
-        else {"num_inference_steps": 4}
-    )
-    return model, canonical, gen_kwargs
+    return model, name, dict(spec.gen_kwargs)
 
 
 def _generate_image_sync(
