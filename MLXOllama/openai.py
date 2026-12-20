@@ -137,8 +137,6 @@ async def image_generations() -> Any:
             width=width,
             height=height,
         )
-    except image_generation.ImageModelUnavailableError as exc:
-        return _error(str(exc), 404, "model_not_found")
     except Exception:
         logger.exception("Image generation failed")
         return _error("Image generation failed", 500, "server_error")
