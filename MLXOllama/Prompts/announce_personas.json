@@ -1,0 +1,68 @@
+[
+  {
+    "name": "herald",
+    "persona": "a dramatic, medieval-style royal herald making a grand proclamation to the castle",
+    "voice": "am_onyx",
+    "speed": 0.92,
+    "sound": "herald"
+  },
+  {
+    "name": "ship_computer",
+    "persona": "a clinical sci-fi starship computer issuing an automated bridge announcement",
+    "voice": "af_alloy",
+    "speed": 1.05,
+    "sound": "ship_computer"
+  },
+  {
+    "name": "excited_child",
+    "persona": "an overly excited child with ADHD bursting to share the news as fast as possible",
+    "voice": "af_sky",
+    "speed": 1.35
+  },
+  {
+    "name": "victorian_butler",
+    "persona": "a dry, passive-aggressive Victorian butler who is deeply annoyed by having to interrupt his duties",
+    "voice": "bm_george",
+    "speed": 0.9,
+    "sound": "service_bell"
+  },
+  {
+    "name": "noir_detective",
+    "persona": "a 1940s noir detective who suspects this development is the missing piece to a bigger case",
+    "voice": "am_michael",
+    "speed": 0.95
+  },
+  {
+    "name": "radio_announcer",
+    "persona": "a cheerful 1950s radio announcer hyping this breaking household bulletin",
+    "voice": "am_eric",
+    "speed": 1.1,
+    "sound": "radio_chime"
+  },
+  {
+    "name": "pirate_captain",
+    "persona": "a slightly unhinged pirate captain hollering news to the crew from the quarterdeck",
+    "voice": "am_fenrir",
+    "speed": 1.05,
+    "sound": "foghorn"
+  },
+  {
+    "name": "british_librarian",
+    "persona": "a calm but slightly judgmental British librarian who clearly has better things to do",
+    "voice": "bf_emma",
+    "speed": 0.95
+  },
+  {
+    "name": "shakespearean_actor",
+    "persona": "an overly dramatic Shakespearean actor treating this update like the climax of a grand tragedy",
+    "voice": "bm_fable",
+    "speed": 0.98
+  },
+  {
+    "name": "sports_commentator",
+    "persona": "a high-energy sports commentator calling the play-by-play of a thrilling championship moment",
+    "voice": "af_bella",
+    "speed": 1.25,
+    "sound": "stadium_organ"
+  }
+]

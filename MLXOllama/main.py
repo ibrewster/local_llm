@@ -9,7 +9,19 @@ import quart
 import sounddevice as sd
 import soundfile as sf
 
-from . import app, speak_queue, tts_queue, config, utils, worker, cache_utils, mcp_client, apple_music, weather
+from . import (
+    announcements,
+    app,
+    apple_music,
+    cache_utils,
+    config,
+    mcp_client,
+    speak_queue,
+    tts_queue,
+    utils,
+    weather,
+    worker,
+)
 from .common import images_from_messages, message_text, read_chat_request
 assert app is not None #because we couldn't be here if it was
 
@@ -113,6 +125,31 @@ async def generate_response():
     sound = payload["sound"] if "sound" in payload else "default"
     speak_queue.put((system, prompt, speed, voice, sound))
     return "Accepted", 202
+
+
+@app.route("/announce", methods=["POST"])
+async def announce():
+    """Generate and speak a persona-styled announcement from raw announcement content."""
+    data = await quart.request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return quart.jsonify({"error": "JSON object body is required"}), 400
+
+    try:
+        result = announcements.build_announcement(data)
+    except ValueError as exc:
+        return quart.jsonify({"error": str(exc)}), 400
+    except (OSError, json.JSONDecodeError, KeyError) as exc:
+        app.logger.error(f"Failed to load announcement configuration: {exc}")
+        return quart.jsonify({"error": "announcement configuration unavailable"}), 500
+
+    speak_queue.put((result["system"], result["prompt"], result["speed"], result["voice"], result["sound"]))
+    return quart.jsonify({
+        "status": "accepted",
+        "persona": result["persona"],
+        "voice": result["voice"],
+        "speed": result["speed"],
+        "sound": result["sound"],
+    }), 202
 
 @app.route('/generate/cache_news', methods=['POST'])
 async def cache_news():
