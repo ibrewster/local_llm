@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 import json
 import logging
 from pathlib import Path
@@ -104,7 +105,10 @@ def build_announcement(data: dict[str, Any]) -> dict[str, Any]:
     requested_persona = data.get("persona")
     chosen = pick_persona(requested_persona)
     template = ANNOUNCE_SYSTEM_PROMPT_PATH.read_text(encoding="utf-8").strip()
-    system = template.format(persona=chosen["persona"])
+    system = template.format(
+        persona=chosen["persona"],
+        current_date_time=datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    )
 
     persona_name = chosen["name"]
     voice = chosen.get("voice", DEFAULT_VOICE)
