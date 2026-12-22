@@ -1,0 +1,402 @@
+DOMAIN: sensor
+NAMES: ['821 23rd Dew point']
+STATE: 19.9
+AREAS: Back Yard, backyard
+ATTRS: ['unit_of_measurement', 'device_class']
+---
+DOMAIN: sensor
+NAMES: ['821 23rd Feels like']
+STATE: 20.8
+AREAS: Back Yard, backyard
+ATTRS: ['unit_of_measurement', 'device_class']
+---
+DOMAIN: sensor
+NAMES: ['821 23rd Heat index']
+STATE: 20.8
+AREAS: Back Yard, backyard
+ATTRS: ['unit_of_measurement', 'device_class']
+---
+DOMAIN: sensor
+NAMES: ['821 23rd Relative humidity']
+STATE: 96
+AREAS: Back Yard, backyard
+ATTRS: ['unit_of_measurement', 'device_class']
+---
+DOMAIN: sensor
+NAMES: ['821 23rd Temperature']
+STATE: 20.8
+AREAS: Back Yard, backyard
+ATTRS: ['unit_of_measurement', 'device_class']
+---
+DOMAIN: sensor
+NAMES: ['821 23rd Wet bulb globe temperature']
+STATE: 20.8
+AREAS: Back Yard, backyard
+ATTRS: ['unit_of_measurement', 'device_class']
+---
+DOMAIN: sensor
+NAMES: ['821 23rd Wet bulb temperature']
+STATE: 20.5
+AREAS: Back Yard, backyard
+ATTRS: ['unit_of_measurement', 'device_class']
+---
+DOMAIN: sensor
+NAMES: ['821 23rd Wind chill']
+STATE: 20.8
+AREAS: Back Yard, backyard
+ATTRS: ['unit_of_measurement', 'device_class']
+---
+DOMAIN: sensor
+NAMES: ['BluMist Humidity']
+STATE: 44
+AREAS: Master bedroom
+ATTRS: ['unit_of_measurement', 'device_class']
+---
+DOMAIN: sensor
+NAMES: ['FNSB NCORE', 'Alaska Air quality index']
+STATE: 21
+AREAS: Front Yard
+ATTRS: ['device_class']
+---
+DOMAIN: sensor
+NAMES: ['FNSB NCORE', 'Alaska Humidity']
+STATE: 52.3
+AREAS: Front Yard
+ATTRS: ['unit_of_measurement', 'device_class']
+---
+DOMAIN: sensor
+NAMES: ['Hall 4-in-1 Humidity']
+STATE: 20.0
+AREAS: Old Hallway
+ATTRS: ['unit_of_measurement', 'device_class']
+---
+DOMAIN: sensor
+NAMES: ['Hrv condensation Humidity']
+STATE: 46.0
+AREAS: crawlspace
+ATTRS: ['unit_of_measurement', 'device_class']
+---
+DOMAIN: sensor
+NAMES: ['Kitchen sink Humidity']
+STATE: 45.7
+AREAS: Kitchen
+ATTRS: ['unit_of_measurement', 'device_class']
+---
+DOMAIN: sensor
+NAMES: ['LR Thermostat Humidity (2)']
+STATE: 31.0
+AREAS: Living Room
+ATTRS: ['unit_of_measurement', 'device_class']
+---
+DOMAIN: sensor
+NAMES: ['Laundry Leak Humidity']
+STATE: unavailable
+AREAS: Old Hallway
+ATTRS: ['unit_of_measurement', 'device_class']
+---
+DOMAIN: sensor
+NAMES: ['MBR Humidity']
+STATE: 36.0
+AREAS: Master bedroom
+ATTRS: ['unit_of_measurement', 'device_class']
+---
+DOMAIN: sensor
+NAMES: ['Master Bath Thermostat Humidity']
+STATE: 33.0
+AREAS: Master bath
+ATTRS: ['unit_of_measurement', 'device_class']
+---
+DOMAIN: sensor
+NAMES: ['Office Thermostat Humidity']
+STATE: 29.0
+AREAS: Office
+ATTRS: ['unit_of_measurement', 'device_class']
+---
+DOMAIN: media_player
+NAMES: ['Plex (poc - poc)']
+STATE: unavailable
+AREAS: 
+ATTRS: []
+---
+DOMAIN: media_player
+NAMES: ['Plex (poc - poc)']
+STATE: unavailable
+AREAS: 
+ATTRS: []
+---
+DOMAIN: media_player
+NAMES: ['Plex (poc - poc)']
+STATE: unavailable
+AREAS: 
+ATTRS: []
+---
+DOMAIN: media_player
+NAMES: ['Plex (poc - poc)']
+STATE: unavailable
+AREAS: 
+ATTRS: []
+---
+DOMAIN: media_player
+NAMES: ['Plex (poc - poc)']
+STATE: unavailable
+AREAS: 
+ATTRS: []
+---
+DOMAIN: media_player
+NAMES: ['Plex (poc - poc)']
+STATE: unavailable
+AREAS: 
+ATTRS: []
+---
+DOMAIN: media_player
+NAMES: ['Plex (poc - poc)']
+STATE: unavailable
+AREAS: 
+ATTRS: []
+---
+DOMAIN: media_player
+NAMES: ['Plex (poc - poc)']
+STATE: unavailable
+AREAS: 
+ATTRS: []
+---
+DOMAIN: media_player
+NAMES: ['Plex (poc - poc)']
+STATE: unavailable
+AREAS: 
+ATTRS: []
+---
+DOMAIN: media_player
+NAMES: ['Plex (poc - poc)']
+STATE: unavailable
+AREAS: 
+ATTRS: []
+---
+DOMAIN: media_player
+NAMES: ['Plex (poc - poc)']
+STATE: unavailable
+AREAS: 
+ATTRS: []
+---
+DOMAIN: media_player
+NAMES: ['Plex (poc - poc)']
+STATE: unavailable
+AREAS: 
+ATTRS: []
+---
+DOMAIN: media_player
+NAMES: ['Plex (poc - poc)']
+STATE: unavailable
+AREAS: 
+ATTRS: []
+---
+DOMAIN: media_player
+NAMES: ['Plex (poc - poc)']
+STATE: unavailable
+AREAS: 
+ATTRS: []
+---
+DOMAIN: media_player
+NAMES: ['Plex (poc - poc)']
+STATE: unavailable
+AREAS: 
+ATTRS: []
+---
+DOMAIN: media_player
+NAMES: ['Plex (poc - poc)']
+STATE: unavailable
+AREAS: 
+ATTRS: []
+---
+DOMAIN: media_player
+NAMES: ['Plex (poc - poc)']
+STATE: unavailable
+AREAS: 
+ATTRS: []
+---
+DOMAIN: media_player
+NAMES: ['Plex (poc - poc)']
+STATE: unavailable
+AREAS: 
+ATTRS: []
+---
+DOMAIN: media_player
+NAMES: ['Plex (poc - poc)']
+STATE: unavailable
+AREAS: 
+ATTRS: []
+---
+DOMAIN: media_player
+NAMES: ['Plex (poc - poc)']
+STATE: unavailable
+AREAS: 
+ATTRS: []
+---
+DOMAIN: media_player
+NAMES: ['Plex (poc - poc)']
+STATE: unavailable
+AREAS: 
+ATTRS: []
+---
+DOMAIN: media_player
+NAMES: ['Plex (poc - poc)']
+STATE: unavailable
+AREAS: 
+ATTRS: []
+---
+DOMAIN: media_player
+NAMES: ['Plex (poc - poc)']
+STATE: unavailable
+AREAS: 
+ATTRS: []
+---
+DOMAIN: media_player
+NAMES: ['Plex (poc - poc)']
+STATE: unavailable
+AREAS: 
+ATTRS: []
+---
+DOMAIN: media_player
+NAMES: ['Plex (poc - poc)']
+STATE: unavailable
+AREAS: 
+ATTRS: []
+---
+DOMAIN: media_player
+NAMES: ['Plex (poc - poc)']
+STATE: unavailable
+AREAS: 
+ATTRS: []
+---
+DOMAIN: media_player
+NAMES: ['Plex (poc - poc)']
+STATE: unavailable
+AREAS: 
+ATTRS: []
+---
+DOMAIN: media_player
+NAMES: ['Plex (poc - poc)']
+STATE: unavailable
+AREAS: 
+ATTRS: []
+---
+DOMAIN: media_player
+NAMES: ['Plex (poc - poc)']
+STATE: unavailable
+AREAS: 
+ATTRS: []
+---
+DOMAIN: media_player
+NAMES: ['Plex (poc - poc)']
+STATE: unavailable
+AREAS: 
+ATTRS: []
+---
+DOMAIN: media_player
+NAMES: ['Plex (poc - poc)']
+STATE: unavailable
+AREAS: 
+ATTRS: []
+---
+DOMAIN: media_player
+NAMES: ['Plex (poc - poc)']
+STATE: unavailable
+AREAS: 
+ATTRS: []
+---
+DOMAIN: media_player
+NAMES: ['Plex (poc - poc)']
+STATE: unavailable
+AREAS: 
+ATTRS: []
+---
+DOMAIN: media_player
+NAMES: ['Plex (poc - poc)']
+STATE: unavailable
+AREAS: 
+ATTRS: []
+---
+DOMAIN: media_player
+NAMES: ['Plex (poc - poc)']
+STATE: unavailable
+AREAS: 
+ATTRS: []
+---
+DOMAIN: media_player
+NAMES: ['Plex (scan - scan)']
+STATE: unavailable
+AREAS: 
+ATTRS: []
+---
+DOMAIN: media_player
+NAMES: ['Plex (scan - scan)']
+STATE: unavailable
+AREAS: 
+ATTRS: []
+---
+DOMAIN: media_player
+NAMES: ['Plex (scan - scan)']
+STATE: unavailable
+AREAS: 
+ATTRS: []
+---
+DOMAIN: fan
+NAMES: ['Sprout']
+STATE: on
+AREAS: Master bedroom
+ATTRS: ['percentage']
+---
+DOMAIN: switch
+NAMES: ['Sprout  Child lock']
+STATE: off
+AREAS: Master bedroom
+ATTRS: []
+---
+DOMAIN: switch
+NAMES: ['Sprout  Display']
+STATE: off
+AREAS: Master bedroom
+ATTRS: []
+---
+DOMAIN: sensor
+NAMES: ['Sprout  PM10']
+STATE: 2
+AREAS: Master bedroom
+ATTRS: ['unit_of_measurement', 'device_class']
+---
+DOMAIN: sensor
+NAMES: ['Sprout  PM2.5']
+STATE: 2
+AREAS: Master bedroom
+ATTRS: ['unit_of_measurement', 'device_class']
+---
+DOMAIN: sensor
+NAMES: ['Tempest Dew point']
+STATE: 20.1
+AREAS: Back Yard, backyard
+ATTRS: ['unit_of_measurement', 'device_class']
+---
+DOMAIN: sensor
+NAMES: ['Tempest Feels like']
+STATE: 20.9
+AREAS: Back Yard, backyard
+ATTRS: ['unit_of_measurement', 'device_class']
+---
+DOMAIN: sensor
+NAMES: ['Tempest Humidity']
+STATE: 96
+AREAS: Back Yard, backyard
+ATTRS: ['unit_of_measurement', 'device_class']
+---
+DOMAIN: sensor
+NAMES: ['Tempest Temperature']
+STATE: 20.9
+AREAS: Back Yard, backyard
+ATTRS: ['unit_of_measurement', 'device_class']
+---
+DOMAIN: sensor
+NAMES: ['Tempest Wet bulb temperature']
+STATE: 20.6
+AREAS: Back Yard, backyard
+ATTRS: ['unit_of_measurement', 'device_class']
+---
