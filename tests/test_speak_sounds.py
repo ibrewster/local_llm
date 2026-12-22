@@ -313,6 +313,41 @@ class TestSpeakAndSoundRouting(unittest.TestCase):
             ],
         )
 
+    def test_speak_thread_logs_raw_llm_response(self):
+        worker = self.mods.worker
+        sq = queue.Queue()
+        sq.put(("System prompt", "Dinner is ready.", 1.0, "am_onyx", "herald"))
+        sq.put("QUIT")
+
+        async def fake_setup(*_a, **_kw):
+            return SimpleNamespace(request_processor=None, processor=None, prompt_tokens=[])
+
+        def fake_submit(*_a, **_kw):
+            tq = queue.Queue()
+            for tok in ("<think>plan</think>", "Hear ye! ", "Dinner is served."):
+                tq.put((tok, 1, False, None))
+            tq.put(("", None, True, None))
+            return tq, None
+
+        with (
+            patch.object(worker, "setup_inference", side_effect=fake_setup),
+            patch.object(worker, "submit_inference", side_effect=fake_submit),
+            self.assertLogs(level="INFO") as logs,
+        ):
+            worker.speak_thread(sq)
+
+        output = "\n".join(logs.output)
+        self.assertIn("Raw Response: <think>plan</think>Hear ye! Dinner is served.", output)
+        items = _drain(self.mods.pkg.tts_queue)
+        self.assertEqual(
+            items,
+            [
+                {"text": "Hear ye!", "speed": 1.0, "voice": "am_onyx", "sound": "herald"},
+                {"text": "Dinner is served.", "speed": 1.0, "voice": "am_onyx"},
+                "__FLUSH__",
+            ],
+        )
+
     def test_gen_goodnight_enqueues_dicts_with_sound_on_first_chunk(self):
         goodnight = self.mods.goodnight
         worker = self.mods.worker

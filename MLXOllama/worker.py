@@ -77,6 +77,7 @@ def speak_thread(speak_queue):
 
             try:
                 buffer = ""
+                raw_response_parts: list[str] = []
                 opts = asyncio.run(
                     setup_inference(message, thinking=use_thinking)
                 )
@@ -105,6 +106,9 @@ def speak_thread(speak_queue):
                         logging.error(f"Unable to generate result: {err}")
                         buffer = "I'm sorry, but an error occured. Please check the logs for more information."
                         break
+
+                    if token_text:
+                        raw_response_parts.append(token_text)
 
                     content = _strip_thinking_token(token_text, thinking_state, final=is_done)
                     if not content:
@@ -146,6 +150,7 @@ def speak_thread(speak_queue):
                         tts_msg["sound"] = sound
                         sound_sent = True
                     tts_queue.put(tts_msg)
+                logging.info("Raw Response: %s", "".join(raw_response_parts))
             finally:
                 tts_queue.put("__FLUSH__")
                 logging.info(f"Completed inference in {time.time() - t1}")

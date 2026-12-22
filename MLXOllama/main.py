@@ -132,11 +132,13 @@ async def announce():
     """Generate and speak a persona-styled announcement from raw announcement content."""
     data = await quart.request.get_json(silent=True)
     if not isinstance(data, dict):
+        app.logger.warning("/announce rejected: JSON object body is required")
         return quart.jsonify({"error": "JSON object body is required"}), 400
 
     try:
         result = announcements.build_announcement(data)
     except ValueError as exc:
+        app.logger.warning("/announce rejected: %s", exc)
         return quart.jsonify({"error": str(exc)}), 400
     except (OSError, json.JSONDecodeError, KeyError) as exc:
         app.logger.error(f"Failed to load announcement configuration: {exc}")

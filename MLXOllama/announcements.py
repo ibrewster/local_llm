@@ -101,7 +101,8 @@ def build_announcement(data: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(prompt, str) or not prompt.strip():
         raise ValueError("prompt is required")
 
-    chosen = pick_persona(data.get("persona"))
+    requested_persona = data.get("persona")
+    chosen = pick_persona(requested_persona)
     template = ANNOUNCE_SYSTEM_PROMPT_PATH.read_text(encoding="utf-8").strip()
     system = template.format(persona=chosen["persona"])
 
@@ -114,16 +115,24 @@ def build_announcement(data: dict[str, Any]) -> dict[str, Any]:
         if not sound or sound.lower() == "none":
             sound = None
 
+    cleaned_prompt = prompt.strip()
+    selection = (
+        "requested"
+        if isinstance(requested_persona, str) and requested_persona.strip()
+        else "random"
+    )
     logging.info(
-        "Prepared announcement with persona=%s voice=%s speed=%s sound=%s",
+        "Announce: selected persona=%s (%s) voice=%s speed=%s sound=%s prompt=%r",
         persona_name,
+        selection,
         voice,
         speed,
         sound,
+        cleaned_prompt,
     )
     return {
         "system": system,
-        "prompt": prompt.strip(),
+        "prompt": cleaned_prompt,
         "persona": persona_name,
         "voice": voice,
         "speed": speed,

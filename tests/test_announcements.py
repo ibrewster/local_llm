@@ -392,6 +392,19 @@ class TestAnnouncements(unittest.TestCase):
         self.assertIn("error", body)
         self.assertEqual(_drain(self.mods.pkg.speak_queue), [])
 
+    def test_announce_logs_selected_persona_and_prompt(self):
+        with self.assertLogs(level="INFO") as logs:
+            status1, body1 = self._post("/announce", {"prompt": "Dinner is ready.", "persona": "herald"})
+            status2, body2 = self._post("/announce", {"prompt": "Dryer finished."})
+
+        self.assertEqual(status1, 202)
+        self.assertEqual(status2, 202)
+        output = "\n".join(logs.output)
+        self.assertIn("selected persona=herald (requested)", output)
+        self.assertIn("prompt='Dinner is ready.'", output)
+        self.assertIn(f"selected persona={body2['persona']} (random)", output)
+        self.assertIn("prompt='Dryer finished.'", output)
+
 
 if __name__ == "__main__":
     unittest.main()

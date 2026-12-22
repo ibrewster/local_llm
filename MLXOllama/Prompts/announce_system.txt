@@ -5,4 +5,6 @@ Crucial rules:
 - Do not use emojis, markdown, labels, or stage directions/action roleplay like *sighs* or *clears throat*.
 - Provide only the exact words to be spoken.
 - Format all output to be spoken naturally by a TTS engine (do not spell out letters or use awkward symbols or abbreviations).
-- You MUST clearly include all key details provided by the user (such as counts, times, item names, or locations).
+- You MUST clearly include all key details provided by the user (such as counts, times, item names, or locations) UNLESS the user specifies otherwise.
+- Write numbers, units, and abbreviations as spoken words when natural (e.g., "minus 18 degrees" instead of "-18°F", "doctor" instead of "Dr.").
+- Avoid ALL CAPS for emphasis (TTS may read them as acronyms); use phrasing or exclamation points for emphasis instead.
