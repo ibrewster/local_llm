@@ -136,6 +136,7 @@ class TTSStreamer(spawn_context.Process):
         self._wyoming_uri = wyoming_uri
         self._wyoming_thread = None
         self._sounds_dir = Path(sounds_dir)
+        self._next_sound = None
 
     def run(self):
         setproctitle.setproctitle("Hermes Speaker")
@@ -176,12 +177,19 @@ class TTSStreamer(spawn_context.Process):
         except KeyboardInterrupt:
             logging.info("TTS Streamer process exiting")
 
-    def send_sound(self, name: str | None) -> bool:
+    def send_sound(self) -> bool:
         """Push a sound effect directly to the packetizer."""
-        audio_np = get_sound(name, self._sounds_dir)
-        if audio_np is None or len(audio_np) == 0:
+        if self._next_sound is None:
             return False
-        self._packetizer.push(audio_np)
+        sound_name, self._next_sound = self._next_sound, None
+        try:
+            audio_np = get_sound(sound_name, self._sounds_dir)
+            if audio_np is None or len(audio_np) == 0:
+                return False
+            self._packetizer.push(audio_np)
+        except Exception:
+            logging.exception("Failed to send sound %r", sound_name)
+            return False
         return True
 
     def process_message(self, msg) -> bool:
@@ -189,22 +197,21 @@ class TTSStreamer(spawn_context.Process):
         if msg == "__FLUSH__":
             self._packetizer.flush()
             self._msgs_streamed = 0
+            self._next_sound = None
             return False
 
         elif not isinstance(msg, dict):
             msg = {"text": msg}
 
-        sound = msg.pop("sound", None)
-        sent_any = False
-
-        if sound is not None:
-            if self.send_sound(sound):
-                sent_any = True
+        if "sound" in msg:
+            self._next_sound = msg.pop("sound")
 
         text = msg.get("text")
         if isinstance(text, str) and text.strip():
             self.send_tts(**msg)
             sent_any = True
+        else:
+            sent_any = self.send_sound()
 
         if sent_any:
             self._msgs_streamed += 1
@@ -268,4 +275,5 @@ class TTSStreamer(spawn_context.Process):
 
     def send_tts(self, text, speed=1.1, voice="af_sarah"):
         for audio_np in self.synthesize_chunks(text, speed=speed, voice=voice):
+            self.send_sound()
             self._packetizer.push(audio_np)

@@ -285,6 +285,83 @@ def test_process_message_string_none_sound_missing_sound_and_flush():
     assert streamer._msgs_streamed == 0
 
 
+def test_process_message_plays_sound_once_across_multiple_chunks():
+    chunks = [sine(200), sine(400), sine(800)]
+    streamer, packetizer = make_streamer(FakeModel(chunks))
+
+    assert streamer.process_message({"sound": "default", "text": "Three chunks."}) is True
+    assert len(packetizer.chunks) == 4
+    assert len(packetizer.chunks[0]) == len(tts_streamer.make_start_chime())
+    assert [len(c) for c in packetizer.chunks[1:]] == [len(c) for c in chunks]
+    assert streamer._next_sound is None
+
+
+def test_process_message_carries_sound_past_zero_chunk_tts_and_clears_on_flush():
+    class SequenceModel:
+        def __init__(self, responses):
+            self._responses = iter(responses)
+
+        def generate(self, text, **kwargs):
+            for audio in next(self._responses):
+                yield SimpleNamespace(audio=mx.array(audio))
+
+    speech = sine(300)
+    model = SequenceModel([[], [speech], [], [speech]])
+    streamer, packetizer = make_streamer(model)
+
+    # First sentence produces 0 chunks -> sound stays pending for sentence 2
+    streamer.process_message({"sound": "default", "text": "---"})
+    assert len(packetizer.chunks) == 0
+    assert streamer._next_sound == "default"
+
+    # Second sentence (without "sound") plays the pending sound before its audio
+    streamer.process_message({"text": "Now speaking."})
+    assert len(packetizer.chunks) == 2
+    assert len(packetizer.chunks[0]) == len(tts_streamer.make_start_chime())
+    assert len(packetizer.chunks[1]) == len(speech)
+    assert streamer._next_sound is None
+
+    # If a 0-chunk utterance is flushed, the pending sound is cleared and does not leak
+    packetizer.reset()
+    streamer.process_message({"sound": "default", "text": "---"})
+    assert streamer._next_sound == "default"
+    assert streamer.process_message("__FLUSH__") is False
+    assert streamer._next_sound is None
+
+    streamer.process_message({"text": "Quiet next call."})
+    assert len(packetizer.chunks) == 1
+    assert len(packetizer.chunks[0]) == len(speech)
+
+
+def test_send_sound_catches_errors_resets_state_and_does_not_block_tts(monkeypatch):
+    speech = sine(300)
+    streamer, packetizer = make_streamer(FakeModel([speech]))
+
+    # Unhashable sound value (e.g. list from unvalidated /generate JSON) hits lru_cache TypeError
+    assert streamer.process_message({"sound": ["doorbell"], "text": "Still speaks."}) is True
+    assert len(packetizer.chunks) == 1
+    assert len(packetizer.chunks[0]) == len(speech)
+    assert streamer._next_sound is None
+
+    # Corrupt/unreadable sound file error in get_sound does not prevent TTS playback
+    packetizer.reset()
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("corrupt audio")
+
+    monkeypatch.setattr(tts_streamer, "get_sound", boom)
+    assert streamer.process_message({"sound": "broken", "text": "Still speaks."}) is True
+    assert len(packetizer.chunks) == 1
+    assert len(packetizer.chunks[0]) == len(speech)
+    assert streamer._next_sound is None
+
+    # Sound-only message returns False cleanly instead of raising
+    packetizer.reset()
+    assert streamer.process_message({"sound": "broken"}) is False
+    assert len(packetizer.chunks) == 0
+    assert streamer._next_sound is None
+
+
 # --------------------------------------------------------------------------- real model
 
 REAL_TEXT = "The quick brown fox jumps over the lazy dog."
