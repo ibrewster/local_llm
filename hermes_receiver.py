@@ -60,7 +60,7 @@ _HTTP_ERRORS = (urllib.error.URLError, http.client.HTTPException, TimeoutError, 
 START_THRESHOLD = 3 # minimum packets to start playback
 
 # Pre-allocate a ring buffer of shared memory blocks
-RING_SIZE = 4096  # number of slots
+RING_SIZE = 16384  # number of slots
 MASK = RING_SIZE - 1
 BLOCK_BYTES = CHANNELS * FRAMES_PER_PACKET * 4  # 4 bytes per float32 sample
 
@@ -130,7 +130,7 @@ def _open_multicast_socket(local_ip: str) -> tuple[socket.socket, bytes]:
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
     try:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, int(3.5 * 1024 * 1024))
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, int(32 * 1024 * 1024))
         actual_size = sock.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)
         print(f"Allocated SO_RCVBUF: {actual_size} bytes")
         sock.bind(('', PORT))
@@ -209,7 +209,7 @@ and data loss, while ensuring the playback thread remains responsive.
             last_mono = time.monotonic()
 
             try:
-                while not exit_is_set():
+                while True:
                     try:
                         slot = write_idx.value & mask
                         recv_into(ring_views[slot], block_bytes)
@@ -219,6 +219,8 @@ and data loss, while ensuring the playback thread remains responsive.
                             read_idx.value = write_idx.value - ring_size
 
                     except socket.timeout:
+                        if exit_is_set():
+                            break
                         # All health checks run strictly when idle (off the packet hot path).
                         now_wall = time.time()
                         now_mono = time.monotonic()

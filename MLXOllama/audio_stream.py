@@ -5,7 +5,7 @@ import threading
 
 from queue import Queue
 
-import mlx
+import mlx.core
 import numpy as np
 
 class AudioPacketizer:
@@ -18,7 +18,7 @@ class AudioPacketizer:
         self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 262144)
         self._port = port
         self._next_send = time.monotonic_ns()
-        packet_rate = (24000 / blocksize) * 6
+        packet_rate = (24000 / blocksize) * 200
         self._packet_interval = int(1e9 / packet_rate)
 
     def push(self, audio: np.ndarray) -> None:
@@ -55,7 +55,7 @@ class AudioStreamer:
         logging.info(f"Starting audio streamer")
         self._queue = Queue()
         self._packetizer = AudioPacketizer(blocksize=blocksize, port=port)
-        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread = threading.Thread(target=self._run, name="Audio_Streamer", daemon=True)
         self._thread.start()
 
     def _run(self):

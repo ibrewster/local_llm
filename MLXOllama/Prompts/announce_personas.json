@@ -17,7 +17,8 @@
     "name": "excited_child",
     "persona": "an overly excited child with ADHD bursting to share the news as fast as possible",
     "voice": "af_sky",
-    "speed": 1.35
+    "speed": 1.35,
+    "sound": "cartoon"
   },
   {
     "name": "victorian_butler",

@@ -22,7 +22,7 @@ from . import audio_stream
 MODEL_NAME = "mlx-community/Kokoro-82M-bf16"
 SAMPLE_RATE = 24000
 SOUNDS_DIR = Path(__file__).resolve().parent / "Sounds"
-SOUND_EXTENSIONS = (".wav", ".flac", ".ogg")
+SOUND_EXTENSIONS = (".wav", ".flac", ".ogg", ".mp3")
 SOUND_TARGET_PEAK = 0.85
 
 
@@ -141,7 +141,7 @@ class TTSStreamer(spawn_context.Process):
     def run(self):
         setproctitle.setproctitle("Hermes Speaker")
         self._model_lock = threading.Lock()
-        self._packetizer = audio_stream.AudioPacketizer()
+        self._packetizer = audio_stream.AudioStreamer()
         logging.info("Loading Audio model")
         #self._audio_model =  load_model("nativ-community/phonon")
         self._audio_model = load_model(MODEL_NAME)

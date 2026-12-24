@@ -236,6 +236,8 @@ class TestHermesReceiver(unittest.TestCase):
         fake_sock = MagicMock()
 
         def fake_recv_into(view, nbytes):
+            if exit_flag.is_set():
+                raise socket.timeout
             view[:nbytes] = payload
             exit_flag.set()
             return nbytes
@@ -286,6 +288,8 @@ class TestHermesReceiver(unittest.TestCase):
         sock3 = MagicMock()
 
         def recv_and_exit(view, nbytes):
+            if exit_flag.is_set():
+                raise socket.timeout
             exit_flag.set()
             return nbytes
 
@@ -331,6 +335,8 @@ class TestHermesReceiver(unittest.TestCase):
         sock2 = MagicMock()
 
         def recv_and_exit(view, nbytes):
+            if exit_flag.is_set():
+                raise socket.timeout
             exit_flag.set()
             return nbytes
 
@@ -374,6 +380,8 @@ class TestHermesReceiver(unittest.TestCase):
 
         def fake_recv(view, nbytes):
             nonlocal timeouts
+            if exit_flag.is_set():
+                raise socket.timeout
             timeouts += 1
             if timeouts <= 4:
                 raise socket.timeout
